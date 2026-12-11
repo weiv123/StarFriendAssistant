@@ -1,0 +1,101 @@
+name: Publish supporter list to Gitee
+
+on:
+  push:
+    branches: [main]
+    paths: [docs/supporters.json, .github/workflows/sync-supporters-to-gitee.yml]
+  workflow_dispatch:
+
+permissions: {}
+concurrency:
+  group: public-supporters-gitee
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'weiv123/StarFriendAssistant' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      GITEE_TOKEN: ${{ secrets.GITEE_SUPPORTERS_TOKEN }}
+    steps:
+      - name: Validate and copy the public JSON only
+        run: |
+          python3 - <<'PY'
+          import base64
+          import json
+          import os
+          import re
+          import subprocess
+          import time
+          from urllib.error import HTTPError
+          from urllib.parse import urlencode
+          from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  return None
+
+          token = os.environ.get("GITEE_TOKEN")
+          if not token:
+              raise SystemExit("Configure GITEE_SUPPORTERS_TOKEN in GitHub Actions secrets first.")
+          http = build_opener(NoRedirect())
+          repo = "https://gitee.com/api/v5/repos/weiv123/starfriend-supporters"
+          target = repo + "/contents/supporters.json"
+          tip = subprocess.check_output(
+              ["git", "ls-remote", "https://github.com/weiv123/StarFriendAssistant.git", "refs/heads/main"],
+              text=True, timeout=15,
+          ).split()
+          if len(tip) != 2 or not re.fullmatch(r"[0-9a-f]{40}", tip[0]):
+              raise SystemExit("Cannot confirm the GitHub main revision.")
+          source = f"https://raw.githubusercontent.com/weiv123/StarFriendAssistant/{tip[0]}/docs/supporters.json"
+
+          def read(url, limit=131072):
+              request = Request(url, headers={"Cache-Control": "no-cache"})
+              with http.open(request, timeout=15) as response:
+                  content = response.read(limit + 1)
+              if len(content) > limit:
+                  raise SystemExit("Response exceeds size limit.")
+              return content
+
+          metadata = json.loads(read(repo))
+          if metadata.get("full_name") != "weiv123/starfriend-supporters" or metadata.get("private") is not False:
+              raise SystemExit("The destination must be the separate public supporter repository.")
+          branch = metadata["default_branch"]
+          raw = read(source, 65536)
+          entries = json.loads(raw.decode("utf-8"))
+          if not isinstance(entries, list) or len(entries) > 100 or any(
+              not isinstance(row, dict) or set(row) != {"name", "amount"}
+              or not isinstance(row["name"], str) or len(row["name"]) > 128
+              or not re.fullmatch(r"[0-9]{1,7}(?:\.[0-9]{1,2})?", str(row["amount"]))
+              or float(row["amount"]) <= 0 for row in entries
+          ):
+              raise SystemExit("Invalid public supporter list; nothing copied.")
+          try:
+              old = json.loads(read(target + "?" + urlencode({"ref": branch})))
+          except HTTPError as error:
+              if error.code != 404:
+                  raise
+              old = None
+          content = base64.b64encode(raw).decode("ascii")
+          if old is None or base64.b64decode(old["content"]) != raw:
+              fields = {"access_token": token, "content": content, "branch": branch,
+                        "message": "Sync public supporter list from GitHub"}
+              if old is not None:
+                  fields["sha"] = old["sha"]
+              request = Request(target, data=urlencode(fields).encode("ascii"),
+                                method="POST" if old is None else "PUT")
+              with http.open(request, timeout=15):
+                  pass
+          for delay in (0, 2, 4, 8):
+              time.sleep(delay)
+              try:
+                  published = json.loads(read(target))
+                  if base64.b64decode(published["content"]) == raw:
+                      print("Gitee public API matches the source.")
+                      break
+              except (HTTPError, TimeoutError):
+                  pass
+          else:
+              raise SystemExit("Gitee public API did not return the published bytes.")
+          PY
