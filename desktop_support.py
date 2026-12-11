@@ -1,4 +1,5 @@
 """Local supporter acknowledgements and a passive desktop list rotation."""
+import base64
 import ipaddress
 import json
 import os
@@ -19,8 +20,10 @@ from desktop_style import row, text
 
 MAX_ROSTER_BYTES = 64 * 1024
 MAX_SUPPORTERS = 100
+GITEE_SUPPORTERS_URL = 'https://gitee.com/api/v5/repos/weiv123/starfriend-supporters/contents/supporters.json'
+GITEE_RESPONSE_BYTES = 96 * 1024
 PUBLIC_REQUEST_SECONDS = 4
-PUBLIC_UI_SECONDS = 6
+PUBLIC_UI_SECONDS = 10
 
 
 def supporter_entries(directory):
@@ -86,21 +89,30 @@ def validate_supporters_url(value):
     return url
 
 
-def public_supporters_url(root):
+def public_supporters_urls(root):
     override = os.getenv('STARFRIEND_SUPPORTERS_URL', '').strip()
     if override:
-        return validate_supporters_url(override)
+        return (validate_supporters_url(override),)
     try:
         with (Path(root) / 'supporters-public.json').open('rb') as stream:
             raw = stream.read(4097)
     except FileNotFoundError:
-        return None
+        return ()
     if len(raw) > 4096:
         raise ValueError('Public supporter configuration is too large')
     config = json.loads(raw.decode('utf-8-sig'))
     if not isinstance(config, dict):
         raise ValueError('Public supporter configuration must be an object')
-    return validate_supporters_url(config.get('url'))
+    primary = validate_supporters_url(config.get('url'))
+    fallback = config.get('fallback_url')
+    if fallback is None:
+        return (primary,)
+    return tuple(dict.fromkeys((primary, validate_supporters_url(fallback))))
+
+
+def public_supporters_url(root):
+    """Return the first address for callers that only need the primary."""
+    return next(iter(public_supporters_urls(root)), None)
 
 
 class RejectRosterRedirect(HTTPRedirectHandler):
@@ -112,7 +124,10 @@ class RejectRosterRedirect(HTTPRedirectHandler):
 
 def fetch_public_supporters(url):
     """No authentication, cookies, proxy credentials, redirects or app data."""
-    request = Request(validate_supporters_url(url), headers={'Accept': 'application/json',
+    url = validate_supporters_url(url)
+    is_gitee = url == GITEE_SUPPORTERS_URL
+    limit = GITEE_RESPONSE_BYTES if is_gitee else MAX_ROSTER_BYTES
+    request = Request(url, headers={'Accept': 'application/json',
                                                              'Accept-Encoding': 'identity',
                                                              'Cache-Control': 'no-cache'})
     deadline = time.monotonic() + PUBLIC_REQUEST_SECONDS
@@ -120,31 +135,44 @@ def fetch_public_supporters(url):
         if response.status != 200 or response.headers.get('Content-Encoding', 'identity').lower() != 'identity':
             raise ValueError('Unexpected supporter response')
         length = response.headers.get('Content-Length')
-        if length is not None and (not length.isascii() or not length.isdecimal() or int(length) > MAX_ROSTER_BYTES):
+        if length is not None and (not length.isascii() or not length.isdecimal() or int(length) > limit):
             raise ValueError('Public supporter list exceeds the size limit')
         raw = bytearray()
         while True:
             if time.monotonic() >= deadline:
                 raise TimeoutError('Public supporter request expired')
-            chunk = response.read1(min(8192, MAX_ROSTER_BYTES + 1 - len(raw)))
+            chunk = response.read1(min(8192, limit + 1 - len(raw)))
             if not chunk:
                 break
             raw.extend(chunk)
-            if len(raw) > MAX_ROSTER_BYTES:
+            if len(raw) > limit:
                 raise ValueError('Public supporter list exceeds the size limit')
+    if is_gitee:
+        item = json.loads(raw)
+        if (not isinstance(item, dict) or item.get('type') != 'file' or item.get('encoding') != 'base64'
+                or item.get('path') != 'supporters.json' or not isinstance(item.get('content'), str)):
+            raise ValueError('Unexpected Gitee supporter response')
+        raw = base64.b64decode(re.sub(r'[\r\n]', '', item['content']), validate=True)
     return parse_supporters(raw, strict=True)
 
 
 def load_public_supporters(root, result):
     """Worker entry point; only return a small result, never touch Qt widgets."""
     try:
-        url = public_supporters_url(root)
-        if url is None:
+        urls = public_supporters_urls(root)
+        if not urls:
             result.put(('unconfigured', None))
             return
-        result.put(('online', fetch_public_supporters(url)))
+        for url in urls:
+            try:
+                entries = fetch_public_supporters(url)
+            except (OSError, ValueError, RecursionError, HTTPException):
+                continue
+            result.put(('online', entries))
+            return
     except (OSError, ValueError, RecursionError, HTTPException):
-        result.put(('offline', None))
+        pass
+    result.put(('offline', None))
 
 
 class SupportRoll(QScrollArea):
