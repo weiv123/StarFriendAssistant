@@ -165,12 +165,13 @@ class PagePositionTests(unittest.TestCase):
         layout = {'attributes': {'type': 'root', 'focused': 'true', 'bundleName': app.DOUYIN},
                   'children': [{'attributes': {'scrollable': 'true', 'bounds': '[80,650][1000,2250]'}}]}
         with patch('app.DATA', self.directory):
-            with patch.object(device, 'window_layout', return_value=layout):
+            with patch.object(device, 'window_layout', return_value=layout), patch.object(
+                    device, 'recognize', return_value='5\t1\t1\t1\t1\t1\t500\t519\t60\t35\t90\t评论'):
                 self.assertEqual(device.comment_region(image), (80, 650, 1000, 2250))
-            with patch.object(device, 'window_layout', return_value={}), patch.object(
-                    device, 'recognize', return_value='5\t1\t1\t1\t1\t1\t500\t649\t60\t35\t90\t评论'):
+            with patch.object(device, 'foreground_nodes', return_value=[{}]), patch.object(
+                    device, 'recognize', return_value='5\t1\t1\t1\t1\t1\t500\t736\t60\t35\t90\t评论'):
                 self.assertEqual(device.comment_region(image, force=True), (0, 859, 1080, 2354))
-            self.assertIsNotNone(self.positions('douyin_comments').box('header'))
+            self.assertEqual(self.positions('douyin_comments').box('scroll'), (0, 859, 1080, 2354))
 
     def test_comment_header_disambiguates_background_and_nested_lists(self):
         device = app.Device('hdc', 'ocr')
@@ -179,18 +180,70 @@ class PagePositionTests(unittest.TestCase):
         device.set_screen_size(image.size)
         nodes = [{'scrollable': 'true', 'bounds': bounds} for bounds in (
             '[0,300][1260,2700]', '[0,1120][1260,2530]', '[20,1130][1240,2530]')]
-        tsv = ('5\t1\t23\t1\t1\t1\t528\t867\t204\t40\t92\t447\n'
-               '5\t1\t23\t1\t1\t2\t608\t863\t49\t59\t92\t条\n'
-               '5\t1\t23\t1\t1\t3\t656\t867\t76\t40\t96\t评论')
+        tsv = ('5\t1\t23\t1\t1\t1\t528\t966\t204\t40\t92\t447\n'
+               '5\t1\t23\t1\t1\t2\t608\t962\t49\t59\t92\t条\n'
+               '5\t1\t23\t1\t1\t3\t656\t966\t76\t40\t96\t评论')
         with patch('app.DATA', self.directory), patch.object(device, 'foreground_nodes', return_value=nodes), \
                 patch.object(device, 'recognize', return_value=tsv) as recognize:
             box = device.comment_region(image)
             self.assertEqual(box, (20, 1130, 1240, 2530))
             self.assertEqual(device.page_positions('douyin_comments').box('scroll'), box)
             recognize.return_value = '5\t1\t1\t1\t1\t1\t600\t870\t60\t45\t96\t评论'
-            with self.assertRaisesRegex(RuntimeError, '多个可能的滚动列表'):
+            with self.assertRaisesRegex(RuntimeError, '未能确认抖音'):
                 device.comment_region(image)
             self.assertEqual(device.page_positions('douyin_comments').box('scroll'), box)
+
+    def test_embedded_douyin_comments_survive_nested_scroll_nodes_without_title(self):
+        for width, height in ((1260, 2844), (1316, 2832), (1080, 2504)):
+            with self.subTest(viewport=(width, height)), patch('app.DATA', self.directory):
+                device = app.Device('hdc', 'ocr')
+                device.device = 'test-phone'
+                device.set_screen_size((width, height))
+                image = Image.new('RGB', (width, height), 'white')
+                main = {'scrollable': 'true',
+                        'bounds': f'[0,{round(height*.123)}][{width},{round(height*.965)}]'}
+                nested = {'scrollable': 'true', 'bounds':
+                          f'[0,{round(height*.38)}][{width},{round(height*.89)}]'}
+                false_body = {'scrollable': 'true', 'bounds':
+                              f'[0,{round(height*.035)}][{width},{round(height*.94)}]'}
+                def row(x, y, text, w=60):
+                    return f'5\t1\t1\t1\t1\t1\t{x}\t{y}\t{w}\t30\t95\t{text}'
+                samples = dict(comment_header=row(round(width*.31), round(height*.30), '回复'),
+                               comment_nav=row(round(width*.10), round(height*.03), '关注'),
+                               comment_composer=row(round(width*.13), round(height*.03), '说点什么...'))
+                with patch.object(device, 'foreground_nodes', return_value=[main]) as nodes, \
+                        patch.object(device, 'recognize', side_effect=lambda im, name, *args, **kw: samples[name]):
+                    first = device.douyin_list(image)
+                    self.assertEqual(first.kind, 'detail')
+                    self.assertLess(first.box[3], height*.92)
+                    nodes.return_value = [main, nested, false_body]
+                    second = device.douyin_list(image, previous=first)
+                    self.assertEqual(second.box, first.box)
+                    # At the bottom, comments need not have a visible reply row.
+                    samples['comment_header'] = ''
+                    self.assertEqual(device.douyin_list(image, previous=second), second)
+                    # The old saved area must not be used if fresh evidence disappears.
+                    samples['comment_composer'] = ''
+                    with self.assertRaisesRegex(RuntimeError, '未继续滑动'):
+                        device.douyin_list(image, previous=second)
+                    nodes.return_value = []
+                    with self.assertRaisesRegex(RuntimeError, '未确认抖音在前台'):
+                        device.douyin_list(image, previous=second)
+
+    def test_douyin_messages_are_not_a_continuation_of_a_comment_list(self):
+        device = app.Device('hdc', 'ocr')
+        device.device = 'test-phone'
+        device.set_screen_size(NEW_SIZE)
+        image = Image.new('RGB', NEW_SIZE)
+        msg = '5\t1\t1\t1\t1\t1\t475\t89\t90\t35\t90\t消息'
+        main = {'scrollable': 'true', 'bounds': '[0,240][1080,2400]'}
+        with patch('app.DATA', self.directory), patch.object(device, 'foreground_nodes', return_value=[main]), \
+                patch.object(device, 'recognize', return_value=msg):
+            current = device.douyin_list(image)
+            self.assertEqual(current.kind, 'messages')
+            self.assertLess(current.box[3], 2400)
+            with self.assertRaisesRegex(RuntimeError, '列表已切换'):
+                device.douyin_list(image, previous=app.DouyinList('sheet', current.box))
 
     def test_mapping_keeps_last_pixel_in_bounds_and_rejects_outside(self):
         self.assertEqual(map_point((1259, 2843), REFERENCE_SIZE, (540, 1252)), (539, 1251))

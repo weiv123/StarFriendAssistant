@@ -30,8 +30,17 @@ class Stop:
     def is_set(self): return self.stopped
 
 class Device:
-    def __init__(self, screenshots): self.screenshots = iter(screenshots); self.clicks = []
-    def screenshot(self, label): return next(self.screenshots)
+    class Frame(str):
+        size = (1260, 2844)
+    def __init__(self, screenshots):
+        self.screenshots = iter(screenshots)
+        self.clicks = []
+        self.garden_keys = []
+    def screenshot(self, label):
+        image = next(self.screenshots)
+        return self.Frame(image) if isinstance(image, str) else image
+    def foreground_bundles(self): return {farm.STAR_BUNDLE}
+    def garden_input(self, points, *args): self.garden_keys.append(args[-1])
     def click(self, x, y): self.clicks.append((x, y))
 
 class Vision:
@@ -146,9 +155,9 @@ class FarmTests(unittest.TestCase):
             ImageDraw.Draw(source).rectangle((250, 1470, 420, 1570), fill='black')
             with tempfile.TemporaryDirectory() as folder:
                 logs = []
-                runner = farm.FarmRunner(Device([space, source, source]), ASSETS, folder,
+                runner = farm.FarmRunner(Device([space, space.copy(), source, source.copy()]), ASSETS, folder,
                                          '白色初心蕊', 15, ASSETS / 'white_chuxin.png', Stop(), logs.append)
-                with self.assertRaisesRegex(farm.GardenPositionUnavailable, '地块边界仍无法确认'):
+                with self.assertRaisesRegex(farm.GardenCalibrationRequired, '无法唯一确认'):
                     runner.reset_garden(source)
                 self.assertEqual(len(runner.device.clicks), 2)
                 self.assertEqual(sum('返回花园检查' in entry for entry in logs), 2)
@@ -169,15 +178,16 @@ class FarmTests(unittest.TestCase):
 
     def test_reset_returns_immediately_when_garden_is_confirmed(self):
         fixtures = Path(__file__).parent / 'fixtures'
-        with Image.open(fixtures / 'reset_shifted.png') as shifted, Image.open(fixtures / 'reset_space.png') as space:
-            home = fully_unlocked_garden()
+        with (Image.open(fixtures / 'reset_shifted.png') as shifted,
+              Image.open(fixtures / 'reset_space.png') as space,
+              Image.open(fixtures / 'garden_caravan.jpg') as home):
             with tempfile.TemporaryDirectory() as folder:
-                runner = farm.FarmRunner(Device([space, home]), ASSETS, folder,
+                runner = farm.FarmRunner(Device([space, space.copy(), home]), ASSETS, folder,
                                          '白色初心蕊', 15, ASSETS / 'white_chuxin.png', Stop(), lambda _: None)
                 with patch.object(runner, 'wait') as wait:
                     result = runner.reset_garden(shifted)
                 self.assertIs(result, home)
-                wait.assert_not_called()
+                self.assertEqual(wait.call_count, 2)
                 self.assertEqual(len(runner.device.clicks), 2)
 
     def test_countdown_clock_locates_moving_popup_and_falls_back(self):
@@ -256,14 +266,14 @@ class FarmTests(unittest.TestCase):
                 return image.convert('RGB')
         basket = load('reset_basket.png')
         with tempfile.TemporaryDirectory() as folder:
-            device = Device([load('reset_shifted.png'), load('reset_space.png'),
-                             load('grid_buds.png'), load('grid_buds.png')])
+            device = Device([basket.copy(), basket.copy(), load('reset_shifted.png'), load('reset_space.png'), load('reset_space.png'),
+                             load('garden_caravan.jpg')])
             runner = farm.FarmRunner(device, ASSETS, folder, '白色初心蕊', 15,
                                      ASSETS / 'white_chuxin.png', Stop(), lambda _: None)
             result = runner.reset_garden(basket)
             self.assertIsNotNone(runner.vision.board_position(result))
-            self.assertEqual(len(device.clicks), 3)
-            self.assertEqual(device.clicks[0], (round(790 * 1260 / 852), round(500 * 2844 / 1920)))
+            self.assertEqual(len(device.clicks), 2)
+            self.assertEqual(device.garden_keys, ['Back'])
 
 
     @staticmethod
@@ -388,10 +398,10 @@ class FarmTests(unittest.TestCase):
             blocked = source.convert('RGB')
         ImageDraw.Draw(blocked).rectangle((0, 1260, 630, 1560), fill=(25, 20, 0))
         blocked = blocked.resize(phone_size, Image.Resampling.LANCZOS)
-        with Image.open(fixtures / 'grid_buds.png') as source:
+        with Image.open(fixtures / 'garden_caravan.jpg') as source:
             cleared = source.convert('RGB').resize(phone_size, Image.Resampling.LANCZOS)
         with tempfile.TemporaryDirectory() as folder:
-            device = Device([blocked, cleared])
+            device = Device([blocked, blocked.copy(), blocked.copy(), cleared])
             device.screen_size = phone_size
             device.page_positions = MagicMock(return_value=None)
             device.foreground_bundles = MagicMock(return_value={farm.STAR_BUNDLE})
@@ -405,7 +415,8 @@ class FarmTests(unittest.TestCase):
                     runner.locate_open_garden(blocked, recover_basket=True)
                 self.assertEqual(device.clicks, [])
             self.assertIs(runner.prepare_garden(), cleared)
-            self.assertEqual(device.clicks, [farm.map_point((790, 500), farm.VIRTUAL, phone_size)])
+            self.assertEqual(device.clicks, [])
+            self.assertEqual(device.garden_keys, ['Back'])
             self.assertTrue(any('可收获' in entry for entry in messages))
 
     def test_visual_harvest_label_matches_actual_mature_screens(self):
@@ -616,6 +627,7 @@ class FarmTests(unittest.TestCase):
         runner = farm.FarmRunner(device, ASSETS, folder, '黄色向日葵', 1,
                                  ASSETS / 'yellow.png', Stop(), lambda message: None)
         runner.vision = Vision()
+        runner.garden_page = lambda image, **kw: ('garden', 1., (0, 0))
         runner.detect_daily_grid = lambda image: image
         runner.popup_text = lambda image: '成熟期 可收获' if image == 'selected' else ''
         return runner, device
@@ -660,17 +672,20 @@ class FarmTests(unittest.TestCase):
         with Image.open(fixtures / 'white_mature_selected.png') as f: selected = f.convert('RGB')
         with Image.open(fixtures / 'white_mature.png') as f: home = f.convert('RGB')
         with tempfile.TemporaryDirectory() as folder:
-            device = Device([home])
+            device = Device([selected.copy(), selected.copy(), home])
             runner = farm.FarmRunner(device, ASSETS, folder, '白色初心蕊', 15,
                                      ASSETS / 'white_chuxin.png', Stop(), lambda message: None)
             self.assertIsNotNone(runner.vision.basket_position(selected))
             # These legacy fixtures contain only a cropped garden; isolate the
             # board locator while testing actual basket-panel dismissal.
+            runner.garden_page = MagicMock(return_value=('garden', 1., (0, 0)))
+            runner.check_home_grid = MagicMock()
             with patch.object(runner.vision, 'board_position', return_value=(519, 1127)):
                 restored = runner.close_overlay(selected)
             plots = runner.vision.classify_plots(runner.vision.bgr(restored), cropped_points(405, 1166))
             self.assertEqual([state for state, _ in plots], ['plant'] * 10)
-            self.assertEqual(len(device.clicks), 1)
+            self.assertEqual(device.clicks, [])
+            self.assertEqual(device.garden_keys, ['Back'])
 
     def test_visibly_mixed_crop_is_detected_without_rejecting_uniform_samples(self):
         vision = farm.FarmVision(ASSETS)
@@ -826,12 +841,65 @@ class FarmTests(unittest.TestCase):
             self.assertEqual(farm.next_check_seconds(folder, '长周期作物', 30, 1, now=1100), 1802)
             self.assertEqual(farm.next_check_seconds(folder, '长周期作物', 30, 0, now=3000), 180)
 
+    def test_read_countdown_then_close_before_rechecking_garden(self):
+        with tempfile.TemporaryDirectory() as folder:
+            runner, device = self.make_runner(['home', 'timer', 'timer', 'timer', 'clean'], folder)
+            device.device = 'test-phone'
+            runner.vision.countdown_popup_score = lambda frame: .966 if frame == 'timer' else .315
+            runner.popup_countdown_text = lambda frame: '00:09:20'
+
+            def board_position(frame):
+                if frame == 'timer':
+                    raise farm.GardenPositionUnavailable('garden anchor hidden by timer')
+                return (495, 1158)
+
+            with patch.object(runner.vision, 'board_position', side_effect=board_position) as locate:
+                with patch('farm.time.time', return_value=1000):
+                    self.assertEqual(runner.run_cycle(), (0, 0))
+                    self.assertEqual(farm.runner_next_check_seconds(runner, 0), 562)
+                self.assertEqual([call.args[0] for call in locate.call_args_list], ['home', 'home', 'clean', 'clean'])
+            self.assertEqual(len(device.clicks), 1)
+            self.assertEqual(device.garden_keys, ['Back'])
+            self.assertEqual(json.loads((Path(folder) / 'farm_maturity.json').read_text())['maturity_at'], 1562)
+
+    def test_confirmed_countdown_requires_fresh_board_for_batch_probe(self):
+        with tempfile.TemporaryDirectory() as folder:
+            runner, device = self.make_runner(['timer', 'timer', 'timer', 'clean'], folder)
+            runner.vision.countdown_popup_score = lambda frame: .966 if frame == 'timer' else 0
+            runner.popup_countdown_text = lambda frame: '00:09:20'
+            state, image, _ = runner.read_plot_response()
+            self.assertEqual(state, 'growing')
+            with patch.object(runner.vision, 'board_position', side_effect=farm.GardenPositionUnavailable):
+                with self.assertRaises(farm.GardenPositionUnavailable):
+                    runner.close_overlay('unverified')
+                self.assertEqual(device.clicks, [])
+            with patch.object(runner.vision, 'plot_points', return_value=[(421, 1154)]) as points:
+                self.assertEqual(runner.prepare_batch_probe(image, '播种', runner.vision.grid,
+                                                            previous_state=state), [(421, 1154)])
+                points.assert_called_once_with('clean')
+            self.assertEqual(device.clicks, [])
+            self.assertEqual(device.garden_keys, ['Back'])
+
+    def test_dismissing_confirmed_countdown_still_requires_clean_garden(self):
+        with tempfile.TemporaryDirectory() as folder:
+            runner, device = self.make_runner(['timer', 'timer', 'timer', 'blocked'], folder)
+            runner.vision.countdown_popup_score = lambda frame: .966 if frame == 'timer' else 0
+            runner.popup_countdown_text = lambda frame: '00:09:20'
+            _, image, _ = runner.read_plot_response()
+            with patch.object(runner.vision, 'board_position', side_effect=farm.GardenPositionUnavailable) as locate:
+                with self.assertRaises(farm.GardenPositionUnavailable):
+                    runner.close_overlay(image, force=True)
+                locate.assert_called_once_with('blocked')
+            self.assertEqual(device.clicks, [])
+            self.assertEqual(device.garden_keys, ['Back'])
+
     def test_leftover_basket_is_closed_before_next_cycle(self):
         with tempfile.TemporaryDirectory() as folder:
-            runner, device = self.make_runner(['home'], folder)
+            runner, device = self.make_runner(['basket', 'basket', 'home'], folder)
             result = runner.close_overlay('basket')
             self.assertEqual(result, 'home')
-            self.assertEqual(len(device.clicks), 1)
+            self.assertEqual(device.clicks, [])
+            self.assertEqual(device.garden_keys, ['Back'])
 
 
     def test_auto_open_captures_only_after_star_reaches_foreground(self):

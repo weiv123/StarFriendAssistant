@@ -24,22 +24,34 @@ ICONS = {
     'phone': '<rect x="7" y="2" width="10" height="20" rx="2"/><path d="M11 18h2"/>',
     'stop': '<rect x="6" y="6" width="12" height="12" rx="2"/>',
     'refresh': '<path d="M20 10a8 8 0 10-1 7m1-12v5h-5"/>',
+    'heart': '<path d="M12 21S3 15 3 8.5a5 5 0 019-3 5 5 0 019 3c0 6.5-9 12.5-9 12.5z"/>',
 }
 
 STYLE = """
-QWidget#shell, QWidget#page, QScrollArea { background:#f2f5f9; border:none; }
-QWidget#rail { background:#172238; }
-QFrame#bar { background:#fff; border-bottom:1px solid #e0e7ef; }
-QFrame#footer { background:#fff; border-top:1px solid #e0e7ef; }
-QFrame#card { background:#fff; border:1px solid #dce5ef; border-radius:13px; }
+QWidget#shell, QWidget#page, QScrollArea { background:#edf2f6; border:none; }
+QWidget#rail { background:#162439; }
+QFrame#bar { background:#fcfdff; border-bottom:1px solid #dce5ed; }
+QFrame#footer { background:#fcfdff; border-top:1px solid #dce5ed; }
+QFrame#connectionChip { background:#eef5f4; border:1px solid #deeae8; border-radius:12px; }
+QFrame#pageIntro {
+    background:qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #eaf5f2, stop:1 #fdfefe);
+    border:1px solid #d4e4e4; border-radius:14px;
+}
+QFrame#card { background:#fff; border:1px solid #dce5ed; border-radius:12px; }
+QFrame#supportOption { background:#f5f9fa; border:1px solid #dce9e8; border-radius:10px; }
+QScrollArea#supportRoll, QFrame#supportEntry { background:#f5f9fa; border:0; }
+QFrame#supportEntry { border-bottom:1px solid #e3eeed; }
 QFrame#rule { background:#e7edf4; }
 QFrame#railRule { background:#33415b; }
 QLabel { color:#203048; background:transparent; }
-QLabel[role='title'] { font-size:31px; font-weight:700; color:#142238; }
+QLabel[role='title'] { font-size:26px; font-weight:700; color:#16293d; }
+QLabel[role='pageSummary'] { color:#486279; font-size:13px; }
+QLabel[role='pageIcon'] { background:#dcefeb; border-radius:10px; }
 QLabel[role='section'] { font-size:17px; font-weight:700; }
 QLabel[role='strong'] { font-weight:700; }
 QLabel[role='muted'] { color:#50627b; }
 QLabel[role='small'] { color:#53657c; font-size:12px; }
+QLabel[role='footerTitle'] { color:#186764; font-weight:700; padding-top:1px; }
 QLabel[role='brand'] { color:#fff; font-size:17px; font-weight:700; }
 QLabel[role='railText'] { color:#aab9d0; font-size:12px; }
 QLabel[role='mark'] { background:#cfe9e8; border-radius:9px; }
@@ -47,16 +59,22 @@ QLabel[role='sectionIcon'] { background:#e6f2f1; border-radius:8px; }
 QLabel[role='tag'] { color:#17645f; background:#e9f4f1; border-radius:6px; padding:3px 8px; font-size:12px; }
 QLabel[role='state'] { color:#465a74; background:#edf1f6; border-radius:6px; padding:3px 8px; font-size:12px; }
 QLabel[role='green'] { color:#167466; font-size:12px; }
+QLabel[role='supportRank'] { background:#e5f2ef; color:#12675e; border-radius:11px; font-weight:700; }
+QLabel[role='supportAvatar'] { background:#dcefeb; color:#275c60; border-radius:13px; font-weight:700; }
+QLabel[role='supportAmount'] { color:#17645f; font-size:16px; font-weight:700; }
+QLabel[role='supportCode'] { background:#fff; border-radius:8px; }
 QPushButton { border:1px solid #d8e2ec; border-radius:8px; background:#fff; color:#263b56; padding:0 13px; }
 QPushButton:hover { background:#edf5f6; border-color:#a7bfc9; }
 QPushButton:pressed { background:#dcecec; }
 QPushButton:focus { border-color:#137a76; }
-QPushButton#nav { text-align:left; background:transparent; border:1px solid transparent; padding:0 11px; color:#c0cee3; }
+QPushButton#nav { text-align:left; background:transparent; border:1px solid transparent; border-left:3px solid transparent; padding:0 9px; color:#c0cee3; }
 QPushButton#nav:hover, QPushButton#nav:focus { background:#25344e; border-color:#455d7b; color:#fff; }
-QPushButton#nav:checked { background:#2b425a; border-color:#46637e; font-weight:700; color:#fff; }
+QPushButton#nav:checked { background:#294356; border-color:#3d5c70; border-left:3px solid #68cfc1; font-weight:700; color:#fff; }
 QPushButton#primary { background:#136c66; border-color:#136c66; color:#fff; font-weight:700; }
 QPushButton#primary:hover { background:#0e5954; }
 QPushButton#primary:focus { border:2px solid #9ad9cf; }
+QPushButton:disabled { background:#edf1f5; color:#687a90; border-color:#d7e0e8; }
+QPushButton#primary:disabled { background:#d9e5e6; color:#42635f; border-color:#c6d9d6; }
 QPushButton#icon, QPushButton#help { padding:0; }
 QPushButton#help { background:transparent; border-color:transparent; }
 QPushButton#help:hover, QPushButton#help:focus { background:#e2f1f1; border-color:#9fbfc5; }

@@ -36,6 +36,11 @@ class Device:
     def __init__(self, frames):
         self.frames = iter(frames)
         self.clicks = []
+        self.garden_keys = []
+    def foreground_bundles(self): return {farm.STAR_BUNDLE}
+    def garden_input(self, points, *args, **kwargs):
+        if args[-1] == 'Back': self.garden_keys.append('Back')
+        else: return self.command(*args, **kwargs)
     def screenshot(self, label): return next(self.frames)
     def click(self, x, y): self.clicks.append((x, y))
 
@@ -149,11 +154,16 @@ class FarmInteractionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             runner, device = self.make_runner(folder, [])
             runner.slow_mode = True
-            runner.vision.overlay_scores = Mock(side_effect=[(.92, 0), (0, 0)])
-            runner.transition_screenshot = Mock(side_effect=['mature', 'garden'])
-            self.assertEqual(farm.FarmRunner.dismiss_garden_overlay(runner), 'garden')
-            self.assertEqual(len(device.clicks), 1)
-            self.assertEqual(runner.transition_screenshot.call_count, 2)
+            frames = [Image.new('RGB', (1316, 2832)) for _ in range(4)]
+            runner.vision.overlay_scores = Mock(side_effect=[(.92, 0)] * 3 + [(0, 0)])
+            runner.vision.countdown_popup_score = Mock(return_value=0)
+            runner.is_reward_popup = Mock(return_value=False)
+            runner.garden_page = Mock(return_value=('garden', 1., (0, 0)))
+            runner.transition_screenshot = Mock(side_effect=frames)
+            self.assertIs(farm.FarmRunner.dismiss_garden_overlay(runner), frames[-1])
+            self.assertEqual(device.clicks, [])
+            self.assertEqual(device.garden_keys, ['Back'])
+            self.assertEqual(runner.transition_screenshot.call_count, 4)
 
     def test_post_batch_uses_safe_frame_without_closing_or_recapturing(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -227,12 +237,14 @@ class FarmInteractionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             runner, device = self.make_runner(folder, ['growing'])
             device.device = 'phone'
+            device.verified_fingerprint = 'a' * 64
             with patch('farm.time.time', return_value=1000):
                 self.assertEqual(runner.run_cycle(), (0, 0))
                 self.assertEqual(farm.runner_next_check_seconds(runner, 0), 2334)
             maturity = Path(folder) / 'farm_maturity.json'
             self.assertEqual(json.loads(maturity.read_text(encoding='utf-8')),
-                             {'target': 'phone', 'maturity_at': 3334})
+                             {'target': 'phone', 'maturity_at': 3334, 'fingerprint': 'a' * 64,
+                              'crop': runner.crop_name})
             with patch.object(runner, '_run_cycle', side_effect=farm.FarmStopped):
                 with self.assertRaises(farm.FarmStopped):
                     runner.run_cycle()
@@ -515,6 +527,19 @@ class FarmInteractionTests(unittest.TestCase):
             self.assertNotEqual(*device.clicks)
             self.assertFalse((Path(folder)/'farm_pending.json').exists())
 
+    def test_wireless_reconnect_preserves_pending_batch_when_grid_changes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            runner, device = self.make_runner(folder, [])
+            runner.mark_pending('收获')
+            pending = Path(folder) / 'farm_pending.json'
+            original = pending.read_bytes()
+            runner.vision.grid = [(0, 0)]
+            runner.verify_pending_after_reconnect = True
+            with self.assertRaises(farm.FarmBatchConflict):
+                runner.run_cycle()
+            self.assertEqual(device.clicks, [])
+            self.assertEqual(pending.read_bytes(), original)
+
     def test_changed_grid_uses_current_plot_response(self):
         with tempfile.TemporaryDirectory() as folder:
             runner, device = self.make_runner(folder, ['growing'])
@@ -600,24 +625,26 @@ class FarmInteractionTests(unittest.TestCase):
                 runner.vision.grid = [(r,c) for r in range(5) for c in range(4)]
                 runner.vision.plots = Mock(side_effect=AssertionError('appearance used'))
                 runner.prepare_garden = lambda: image
+                runner.crop_name = '黄色时光珀'
                 runner.popup_text = lambda frame: '黄色时光珀 成长期 00:38:52'
                 self.assertGreater(runner.vision.countdown_popup_score(image), .90)
                 with patch('farm.time.time', return_value=1000):
                     self.assertEqual(runner.run_cycle(), (0, 0))
                     self.assertEqual(runner.observed_maturity_at, 3334)
-                self.assertEqual(len(device.clicks), 1)
+                self.assertEqual(len(device.clicks), 0)  # Do not tap through the open timer.
                 runner.vision.plots.assert_not_called()
 
     def test_real_remaining_time_popup_is_closed_before_next_probe(self):
         with tempfile.TemporaryDirectory() as folder:
             with Image.open(Path(__file__).parent/'fixtures'/'gold_growing_shifted.jpg') as source:
                 selected = source.convert('RGB')
-            closed = selected.resize(farm.VIRTUAL, Image.Resampling.LANCZOS)
-            ImageDraw.Draw(closed).rectangle((80, 800, 790, 1250), fill='black')
-            device = Device([closed])
+            with Image.open(Path(__file__).parent/'fixtures'/'garden_caravan.jpg') as source:
+                closed = source.convert('RGB').resize(selected.size, Image.Resampling.LANCZOS)
+            device = Device([selected.copy(), selected.copy(), closed])
             runner = farm.FarmRunner(device, ASSETS, folder, '粉色筑梦花', 30,
                                      ASSETS/'pink_zhumeng.png', threading.Event(), lambda _: None)
             runner.wait = lambda seconds: None
             self.assertGreater(runner.vision.countdown_popup_score(selected), .90)
             self.assertIs(runner.close_overlay(selected), closed)
-            self.assertEqual(len(device.clicks), 1)
+            self.assertEqual(device.clicks, [])
+            self.assertEqual(device.garden_keys, ['Back'])

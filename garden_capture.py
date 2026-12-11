@@ -279,12 +279,12 @@ class GardenCapture:
             self.failure = CaptureUnavailable(f'未确认触摸目标的悬浮窗状态，请检查手机后再启动：{exc}')
             raise self.failure from exc
 
-    def close(self):
+    def close(self, *, replaced=False):
         if self.finished.is_set():
             return
         self.finished.set()
         try:
-            if self.launched and self.device.device == self.target:
+            if not replaced and self.launched and self.device.device == self.target:
                 try:
                     if self.request('stop') != 'stopped':
                         raise CaptureUnavailable('手机未确认结束采集。')
@@ -293,9 +293,18 @@ class GardenCapture:
         except Exception as exc:
             self.log(f'采集助手停止未确认，可从手机系统录屏提示主动停止：{exc}')
         finally:
-            if self.forward_created and self.device.device == self.target:
+            if self.forward_created and (replaced or self.device.device == self.target):
                 try:
-                    self.hdc.run('fport', 'rm', f'tcp:{LOCAL_PORT}', f'tcp:{PHONE_PORT}', target=self.target, timeout=8)
+                    rule = (f'tcp:{LOCAL_PORT}', f'tcp:{PHONE_PORT}')
+                    if replaced:
+                        mapping = self.hdc.run('fport', 'ls', target=self.target, timeout=2)
+                        owns_forward = any(self.target in fields and '[Reverse]' not in fields and
+                                           tuple(field for field in fields if field.startswith('tcp:')) == rule
+                                           for line in mapping.splitlines() if (fields := line.split()))
+                    else:
+                        owns_forward = True
+                    if owns_forward:
+                        self.hdc.run('fport', 'rm', *rule, target=self.target, timeout=2 if replaced else 8)
                 except Exception as exc:
                     self.log(f'清理采集助手端口转发未确认：{exc}')
             self.ready = False

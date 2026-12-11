@@ -5,7 +5,7 @@ import subprocess
 import threading
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from douyin_monitor import HdcClient, NO_WINDOW, PORT, WolTcp, parse_targets
@@ -275,6 +275,30 @@ class FaultDelivery:
             if fault:
                 self.status('WOL 通知通道配置、登记或回执异常。')
             return False, bool(fault)
+
+
+def sync_pairing_target(data, hdc, target, fingerprint, stop):
+    """Associate a verified TCP connection with an existing WOL pairing."""
+    if not fingerprint or ':' not in target or stop.is_set():
+        return None
+    store = PairingStore(data)
+    record = store.load()
+    if not record or (record.target == target and record.fingerprint == fingerprint):
+        return None
+    if record.fingerprint:
+        if record.fingerprint != fingerprint:
+            return None
+    else:
+        phone = WolPhone(hdc, target, stop, timeout=3)
+        phone.connect()
+        reply = phone.request('pushRegistration', pairingKey=record.key)
+        if not reply.get('ok') or not record.token or reply.get('pushToken') != record.token:
+            return None
+    if stop.is_set():
+        return None
+    if store.save(replace(record, target=target, fingerprint=fingerprint), previous=record):
+        return record
+    return None
 
 
 def pair_phone(data, hdc, selected, key, stop):

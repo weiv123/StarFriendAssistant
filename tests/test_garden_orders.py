@@ -230,7 +230,7 @@ class GardenOrderTests(unittest.TestCase):
         with patch('garden_orders.time.monotonic', return_value=55), patch('garden_orders.time.time', return_value=wall_now):
             self.assertTrue(self.orders.set_timer(50, None))
         self.assertEqual(self.orders.due, 10220)
-        self.runner.log.assert_called_once_with('花园订单倒计时读数 10170 秒，下次检查 2026-12-04 00:00:00。')
+        self.runner.log.assert_any_call('花园订单倒计时读数 10170 秒，下次检查 2026-12-04 00:00:00。')
 
     def test_real_order_bubble_reads_timer_without_sending_touches(self):
         orders = self.orders
@@ -241,6 +241,11 @@ class GardenOrderTests(unittest.TestCase):
         with patch('garden_orders.time.monotonic', return_value=50):
             self.assertTrue(orders.step(image, 46))
         self.assertEqual(orders.due, 46 + 3*3600 + 36*60 + 49)
+        messages = [c.args[0] for c in self.runner.log.call_args_list]
+        self.assertTrue(any('沿用传入截图' in m and '订单面板检查' in m and '主页与气泡识别' in m for m in messages))
+        self.assertTrue(any('订单倒计时 OCR' in m for m in messages))
+        self.runner.screenshot.assert_not_called()
+        self.runner.transition_screenshot.assert_not_called()
         matches = orders.vision.recognition_details(orders.last_frame)
         for name in ('timer', 'bubble_outline', 'timer_digits'):
             self.assertTrue(matches[name]['accepted'], matches)
@@ -605,21 +610,60 @@ class GardenOrderTests(unittest.TestCase):
         self.assertEqual(orders.step.call_args.args, (None, None))
         self.assertIsNone(worker.order_retry)
 
-    def test_auto_orders_wait_until_garden_position_is_confirmed(self):
+    def test_auto_orders_require_home_but_not_crop_grid(self):
         control = GardenControl(threading.Event())
         control.start_farm({})
         orders = Mock(due=0)
         worker = GardenCoordinator(self.runner.device, control, None, None, Mock(),
                                    make_orders=lambda: orders)
         worker.orders = orders
+        worker.farm = Mock(last_capture_started=42)
         worker.retries['种植'] = (60, GardenPositionUnavailable('地块边界未确认'))
-        self.assertIsNone(worker.order_deadline())
-        worker.service_orders()
-        orders.step.assert_not_called()
-        worker.retries.clear()
+        worker.farm.prepare_order_garden.side_effect = [FarmStopped('未确认自己的花园'), 'fresh-home-frame']
         self.assertEqual(worker.order_deadline(), 0)
         worker.service_orders()
+        orders.step.assert_not_called()
+        self.assertTrue(worker.orders_need_open)
+        with patch('garden_control.time.monotonic', return_value=worker.order_deadline()):
+            worker.service_orders()
         orders.step.assert_called_once()
+        self.assertEqual(orders.step.call_args.args, ('fresh-home-frame', 42))
+        worker.farm.prepare_garden.assert_not_called()
+        self.assertIn('种植', worker.retries)
+
+    def test_unconfirmed_home_for_order_does_not_restart_or_submit(self):
+        control = GardenControl(threading.Event())
+        control.start_farm({})
+        orders = Mock(due=0)
+        worker = GardenCoordinator(self.runner.device, control, None, None, Mock(),
+                                   make_orders=lambda: orders)
+        worker.orders_need_open = True
+        worker.farm = Mock()
+        worker.farm.prepare_order_garden.side_effect = GardenPositionUnavailable('未确认自己的花园')
+        with patch('garden_control.time.monotonic') as now, patch.object(worker, 'restore_garden') as restore:
+            for current in (0, 10, 70, 130, 430):
+                now.return_value = current
+                worker.service_orders()
+        restore.assert_not_called()
+        orders.step.assert_not_called()
+        self.assertTrue(worker.orders_need_open)
+
+    def test_manual_grid_repair_can_fit_during_order_retry_but_not_real_order_deadline(self):
+        control = GardenControl(threading.Event())
+        control.start_farm({})
+        worker = GardenCoordinator(self.runner.device, control, None, None, Mock())
+        worker.generation = control.farm_generation
+        worker.orders = Mock(due=160)
+        worker.farm_due = 900
+        control.manual_phone_request = Mock(repair_garden=True)
+        self.assertEqual(worker.manual_phone_deadline(), (160, '订单'))
+        worker.order_retry = (154, OrderViewUnavailable('等待复查'))
+        with patch('garden_control.time.monotonic', return_value=100):
+            self.assertEqual(worker.manual_phone_deadline(), (160, '订单'))
+        worker.orders.due = 0
+        self.assertEqual(worker.manual_phone_deadline(), (900, '种植'))
+        control.manual_phone_request.repair_garden = False
+        self.assertEqual(worker.manual_phone_deadline(), (154, '订单'))
 
     def test_persistent_unreadable_order_view_backs_off_without_restarting_star(self):
         control = GardenControl(threading.Event())
@@ -660,10 +704,10 @@ class GardenOrderTests(unittest.TestCase):
                 worker.service_orders()
             self.assertEqual(orders.step.call_count, 4)
             self.assertEqual(worker.order_retry[0], 430)
-            restore.assert_called_once_with('种植')
+            restore.assert_called_once_with('订单')
             now.return_value = 430
             worker.service_orders()
         self.assertEqual(orders.step.call_count, 5)
-        self.assertEqual(restore.call_args_list, [call('种植'), call('种植')])
+        self.assertEqual(restore.call_args_list, [call('订单'), call('订单')])
         self.assertIsNone(worker.order_retry)
         self.assertTrue(control.farm_enabled.is_set())

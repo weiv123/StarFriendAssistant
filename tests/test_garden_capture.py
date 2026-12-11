@@ -25,6 +25,20 @@ class GardenCaptureTests(TestCase):
         self.assertFalse(covered(((0, 19), (60, 19)), WINDOW))
         self.assertFalse(covered(((30, 25),), dict(WINDOW, touchable=False)))
 
+    def test_replaced_capture_only_cleans_its_old_forward(self):
+        from garden_capture import LOCAL_PORT, PHONE_PORT
+
+        self.device.device = 'new:43925'
+        self.session.launched = self.session.forward_created = True
+        mapping = f'phone tcp:{LOCAL_PORT} tcp:{PHONE_PORT} [Forward]'
+        with patch.object(self.session, 'request') as request, patch.object(
+                self.device, 'command') as device_command, patch.object(
+                self.session.hdc, 'run', return_value=mapping) as hdc:
+            self.session.close(replaced=True)
+        request.assert_not_called()
+        device_command.assert_not_called()
+        hdc.assert_called_with('fport', 'rm', f'tcp:{LOCAL_PORT}', f'tcp:{PHONE_PORT}', target='phone', timeout=2)
+
     def test_covered_touch_always_restores_after_send_error(self):
         self.device.garden_capture = self.session
         tcp = MagicMock()

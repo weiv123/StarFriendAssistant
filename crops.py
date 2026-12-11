@@ -37,6 +37,36 @@ def canonical_crop_name(name):
     return name
 
 
+def named_friend_crop(name):
+    if (not isinstance(name, str) or not 1 <= len(name) <= 30 or name != name.strip() or
+            not all(c.isalnum() or c in ' _-·（）()' for c in name) or
+            name in (*FRIEND_CROP_CHOICES, CUSTOM) or canonical_crop_name(name) != name):
+        raise ValueError('请输入 1～30 个字符的新品种名称，可用文字、数字、空格、括号、横线、下划线和间隔号。')
+    return name
+
+
+def friend_crop_sample_path(data, crop):
+    directory = Path(data) / 'friend_crop_templates'
+    if crop == CUSTOM_FRIEND_CROP:
+        return directory / 'custom.png'
+    if crop in PRESETS:
+        return directory / PRESETS[crop][1]
+    return directory / 'named' / f'crop-{named_friend_crop(crop)}.png'
+
+
+def friend_crop_choices(data):
+    directory = Path(data) / 'friend_crop_templates' / 'named'
+    names = []
+    for path in sorted(directory.glob('crop-*.png')):
+        if path.is_file():
+            try:
+                names.append(named_friend_crop(path.stem[5:]))
+            except ValueError:
+                continue
+    builtins = FRIEND_CROP_CHOICES if friend_crop_sample_path(data, CUSTOM_FRIEND_CROP).is_file() else FRIEND_CROP_CHOICES[:-1]
+    return (*builtins, *names)
+
+
 def template_path(root, data, crop):
     root, data = Path(root), Path(data)
     if crop == CUSTOM:

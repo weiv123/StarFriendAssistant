@@ -135,7 +135,7 @@ def model_endpoint(data, stop, log):
         port = channel.getsockname()[1]
     key = secrets.token_hex(24)
     env = dict(os.environ, LLAMA_API_KEY=key)
-    log('正在启动本地作物栏模型…')
+    log('正在启动本地定位模型…')
     with (root / 'server.log').open('wb') as trace:
         process = subprocess.Popen([
             str(root / 'bin' / 'llama-server.exe'), '-m', 'model.gguf', '--mmproj', 'mmproj.gguf',

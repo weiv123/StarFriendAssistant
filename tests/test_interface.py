@@ -33,6 +33,130 @@ class InterfaceTests(unittest.TestCase):
         self.data_patch.stop()
         self.temp.cleanup()
 
+    def test_saved_preview_panel_filters_and_renders_without_phone(self):
+        from types import SimpleNamespace
+        import saved_previews
+        a = SimpleNamespace(key='a', group='好友样本', title='霞汐水晶莲 · 成长期', detail='已保存的原样本')
+        b = SimpleNamespace(key='b', group='框选', title='资料页 ID 区域', detail='示意图（未保存原图）')
+        def descendants(w):
+            for child in w.winfo_children():
+                yield child
+                yield from descendants(child)
+        with (patch.object(saved_previews, 'entries', return_value=[a, b]),
+              patch.object(saved_previews, 'render', return_value=Image.new('RGB',(30,40))) as render,
+              patch.object(app.Device, 'command') as hdc):
+            self.ui.show_saved_previews('霞汐')
+            win = next(w for w in self.root.winfo_children() if isinstance(w,tk.Toplevel))
+            tree = next(w for w in descendants(win) if isinstance(w,ttk.Treeview))
+            search = next(w for w in descendants(win) if isinstance(w,ttk.Entry))
+            self.assertEqual(len(tree.get_children()), 1)
+            render.assert_called_once_with(a)
+            search.delete(0,'end'); search.insert(0,'资料页')
+            self.root.update()
+            self.assertEqual(len(tree.get_children()), 1)
+            self.assertEqual(tree.item(tree.get_children()[0],'values'), (b.title,))
+            render.assert_called_with(b)
+            hdc.assert_not_called()
+            win.destroy()
+
+    def test_current_crop_preview_displays_existing_sample_without_phone(self):
+        path = self.folder / 'sample.png'
+        Image.new('RGB', (36, 28), '#f2577e').save(path)
+        with (patch.object(self.ui, 'crop_preview_state', return_value=(path, '成熟作物样本', 1)),
+              patch.object(app.Device, 'command') as hdc):
+            self.ui.show_current_crop_preview('friend')
+            win = next(w for w in self.root.winfo_children() if isinstance(w,tk.Toplevel))
+            self.assertEqual(win.title(), '查看作物样本')
+            panel, = win.winfo_children()
+            self.assertTrue(any(getattr(child,'image',None) for child in panel.winfo_children()))
+            hdc.assert_not_called()
+            win.destroy()
+
+    def test_high_friend_roster_shows_read_only_availability_sorted(self):
+        from high_friend_list import HighFriendList
+        from high_friend_visits import HighFriendVisits, set_cooldown_minutes
+        from friend_harvest import high_friend_receipt_path
+
+        roster = HighFriendList(self.folder)
+        fp, crop = 'a' * 64, '芋泥毛绒绒'
+        waiting, ready, pending = '0123456789', '1123456789', '2123456789'
+        for account, name in ((waiting,'等一会'),(ready,'可以拜访'),(pending,'核验中')):
+            roster.upsert(account, name)
+        self.ui.farm_friend_crop.set(crop)
+        self.assertTrue(set_cooldown_minutes(self.folder,crop,240))
+        visits = HighFriendVisits(self.folder,fp)
+        self.assertTrue(visits.record_visit(waiting, requested_crop=crop, observed_crop=crop,
+                                          confirmed_collected=24, remaining_scissors=0, outcome='collected'))
+        self.assertTrue(visits.defer_after_full_collection(waiting,crop,configured_minutes=240,
+                                                          fresh_same_friend=True))
+        receipt = high_friend_receipt_path(self.folder,fp,pending)
+        receipt.parent.mkdir(parents=True)
+        receipt.write_text('pending', encoding='utf8')
+        before = visits.observation(waiting)
+        with patch.object(self.ui,'high_friend_status_phone',return_value=(fp,'当前任务手机')), \
+             patch.object(app.Device,'command') as command:
+            self.ui.show_high_friends()
+            window = next(w for w in self.root.winfo_children() if isinstance(w,tk.Toplevel))
+            tree = next(w for f in window.winfo_children() for w in f.winfo_children()
+                        if isinstance(w,ttk.Treeview))
+            self.assertEqual(tree.get_children(), (ready,waiting,pending))
+            self.assertEqual([tree.item(row,'values')[2] for row in tree.get_children()],
+                             ['可搜索','等待中','待核验'])
+            self.assertNotEqual(tree.item(waiting,'values')[3], '—')
+            tree.selection_set(ready)
+            bar = next(f for f in window.winfo_children() if any(
+                isinstance(w,ttk.Button) and w.cget('text')=='修改名称' for w in f.winfo_children()))
+            with patch.object(app.simpledialog,'askstring',return_value='新名称'):
+                next(w for w in bar.winfo_children() if w.cget('text')=='修改名称').invoke()
+            self.assertEqual(tree.item(ready,'values')[1], '新名称')
+            self.assertEqual(tree.selection(), (ready,))
+            command.assert_not_called()
+            window.destroy()
+        self.assertEqual(visits.observation(waiting),before)
+
+    def test_high_friend_roster_growth_policy_and_observation_are_explicit(self):
+        from high_friend_list import HighFriendList
+        from high_friend_visits import HighFriendVisits, growth_priority_minutes
+
+        fp, crop, account = 'a' * 64, '芋泥毛绒绒', '0123456789'
+        HighFriendList(self.folder).upsert(account, '测试好友')
+        self.ui.farm_friend_crop.set(crop)
+        visits = HighFriendVisits(self.folder, fp)
+        self.assertTrue(visits.record_visit(account, requested_crop=crop))
+        record = visits.observation(account)
+        record.update(crop_match='target', growth_stage='growing',
+                      scissors_known=True, visible_scissors=0)
+        self.assertTrue(visits._write(account, record))
+        def widgets(parent):
+            for widget in parent.winfo_children():
+                yield widget
+                yield from widgets(widget)
+        with patch.object(self.ui,'high_friend_status_phone',return_value=(fp,'当前任务手机')), \
+             patch.object(self.ui,'capture_friend_growth') as capture, \
+             patch.object(app.Device,'command') as command:
+            self.ui.show_high_friends()
+            window = next(w for w in self.root.winfo_children() if isinstance(w,tk.Toplevel))
+            all_widgets = list(widgets(window))
+            tree = next(w for w in all_widgets if isinstance(w,ttk.Treeview))
+            self.assertEqual(tree.item(account,'values')[4:7], ('目标作物','成长期样本','0 把'))
+            self.assertEqual(growth_priority_minutes(self.folder,crop), 0)
+            check = next(w for w in all_widgets if isinstance(w,ttk.Checkbutton)
+                         and w.cget('text') == '优先搜索待采集的成长期')
+            check.invoke()
+            self.assertEqual(growth_priority_minutes(self.folder,crop), 0)
+            save = next(w for w in all_widgets if isinstance(w,ttk.Button)
+                        and w.cget('text') == '保存优先策略')
+            save.invoke()
+            self.assertEqual(growth_priority_minutes(self.folder,crop), 15)
+            next(w for w in all_widgets if isinstance(w,ttk.Button)
+                 and w.cget('text') == '绑定成长期样本').invoke()
+            capture.assert_called_once()
+            check.invoke(); save.invoke()
+            self.assertEqual(growth_priority_minutes(self.folder,crop), 0)
+            self.assertEqual(visits.observation(account),record)
+            command.assert_not_called()
+            window.destroy()
+
     def test_wol_subscription_queues_during_crop_wait_and_interlocks_pairing_and_forget(self):
         from wol_push import Pairing
 
@@ -340,6 +464,19 @@ class InterfaceTests(unittest.TestCase):
         finally:
             window.destroy()
 
+    def test_local_model_diagnostics_defaults_off_and_restores_from_settings(self):
+        self.assertFalse(self.ui.farm_local_model_diagnostics.get())
+        self.assertFalse(app.local_model_logging_preference(self.folder)['local_model_diagnostics'])
+        self.ui.farm_local_model_diagnostics.set(True)
+        self.assertTrue(self.ui.save_farm_preference('local_model_diagnostics'))
+        window = tk.Toplevel(self.root)
+        try:
+            restored = app.App(window)
+            self.assertTrue(restored.farm_local_model_diagnostics.get())
+            self.assertFalse(restored.farm_local_seedbar_model.get())
+        finally:
+            window.destroy()
+
     def test_invalid_interval_does_not_start_or_save(self):
         self.ui.farm_crop.set('黄色向日葵')
         self.ui.farm_minutes.set('1')
@@ -374,6 +511,44 @@ class InterfaceTests(unittest.TestCase):
         self.assertTrue(restored.farm_friend_harvest.get())
         self.assertEqual(restored.farm_friend_interval_ms.get(), '80')
         window.destroy()
+
+    def test_wait_high_friend_option_is_exclusive_persisted_and_used(self):
+        self.assertFalse(self.ui.farm_friend_harvest_high.get())
+        self.ui.farm_friend_harvest.set(True)
+        self.assertTrue(self.ui.save_farm_preference('friend_harvest'))
+        self.ui.farm_friend_harvest_high.set(True)
+        self.assertTrue(self.ui.save_farm_preference('friend_harvest_high'))
+        self.assertFalse(self.ui.farm_friend_harvest.get())
+        window = tk.Toplevel(self.root)
+        restored = app.App(window)
+        self.assertTrue(restored.farm_friend_harvest_high.get())
+        self.assertFalse(restored.farm_friend_harvest.get())
+        window.destroy()
+        self.ui.farm_crop.set('黄色向日葵')
+        self.ui.farm_minutes.set('1')
+        self.ui.farm_schedule.set(True)
+        with patch.object(self.ui,'launch_garden') as launch, patch('app.messagebox.showerror') as err:
+            self.ui.start_farm()
+            launch.assert_not_called()
+        self.assertIn('定时模式会关闭程序', err.call_args.args[1])
+        self.ui.farm_schedule.set(False)
+        with patch.object(self.ui,'launch_garden') as launch, patch('app.messagebox.showinfo') as info:
+            self.ui.start_farm()
+            launch.assert_not_called()
+        self.assertEqual(info.call_args.args[0],'名单为空')
+        app.HighFriendList(self.folder).upsert('0123456789')
+        with patch.object(self.ui,'launch_garden') as launch, patch('app.messagebox.showinfo') as info:
+            self.ui.start_farm()
+            launch.assert_not_called()
+        self.assertEqual(info.call_args.args[0],'请选择作物')
+        self.ui.farm_friend_crop.set('芋泥毛绒绒')
+        with patch.object(self.ui,'launch_garden') as launch, patch.object(self.ui,'check_friend_crop_sample',return_value=True):
+            self.ui.start_farm()
+        launch.assert_called_once()
+        self.assertEqual(launch.call_args.args[0].runtime_settings()['friend_mode'],'high')
+        self.ui.farm_friend_harvest.set(True)
+        self.assertTrue(self.ui.save_farm_preference('friend_harvest'))
+        self.assertFalse(self.ui.farm_friend_harvest_high.get())
 
     def test_friend_crop_is_saved_and_restored_independently(self):
         self.assertEqual(self.ui.farm_friend_crop.get(), '全部作物')
@@ -425,22 +600,32 @@ class InterfaceTests(unittest.TestCase):
         buttons['保存范围'].invoke()
         self.assertIsNone(positions.box('region'))
 
-    def test_close_star_option_is_exclusive_and_restored(self):
-        self.assertFalse(self.ui.farm_close_star.get())
+    def test_close_star_and_friend_options_are_compatible_and_restored(self):
         self.ui.farm_close_star.set(True)
         self.ui.farm_friend_harvest.set(True)
-        self.assertFalse(self.ui.farm_close_star.get())
-        self.assertIn('disabled', self.ui.close_star_check.state())
-        self.ui.farm_friend_harvest.set(False)
+        self.assertTrue(self.ui.farm_close_star.get())
         self.assertNotIn('disabled', self.ui.close_star_check.state())
-        self.ui.farm_close_star.set(True)
         self.ui.farm_crop.set('黄色向日葵'); self.ui.farm_minutes.set('1')
         with patch.object(self.ui, 'launch'):
             self.ui.start_farm()
         window = tk.Toplevel(self.root)
         restored = app.App(window)
         self.assertTrue(restored.farm_close_star.get())
+        self.assertTrue(restored.farm_friend_harvest.get())
         window.destroy()
+
+    def test_friend_refresh_interval_persists_in_either_unit(self):
+        for unit, value, seconds in [('秒', '75', 75), ('分钟', '1.25', 75)]:
+            self.ui.farm_friend_refresh_unit.set(unit)
+            self.ui.farm_friend_refresh_value.set(value)
+            self.assertTrue(self.ui.save_farm_preference('friend_refresh_interval_seconds'))
+            saved = json.loads((self.folder / 'farm_settings.json').read_text(encoding='utf-8'))
+            self.assertEqual(saved['friend_refresh_interval_seconds'], seconds)
+            window = tk.Toplevel(self.root)
+            restored = app.App(window)
+            self.assertEqual(restored.farm_friend_refresh_unit.get(), unit)
+            self.assertEqual(restored.farm_friend_refresh_value.get(), value)
+            window.destroy()
 
     def test_overlay_option_requires_close_star_and_persists(self):
         self.assertIn('disabled', self.ui.overlay_check.state())
@@ -458,8 +643,7 @@ class InterfaceTests(unittest.TestCase):
         self.assertTrue(restored.farm_overlay_when_closed.get())
         self.assertNotIn('disabled', restored.overlay_check.state())
         window.destroy()
-        self.ui.farm_friend_harvest.set(True)
-        self.assertFalse(self.ui.farm_close_star.get())
+        self.ui.farm_close_star.set(False)
         self.assertIn('disabled', self.ui.overlay_check.state())
 
     def test_tcp_enter_checks_the_address_in_the_classic_combobox(self):
@@ -506,6 +690,7 @@ class InterfaceTests(unittest.TestCase):
         with patch.object(app.Device, 'command', side_effect=['[Empty]', '[Empty]', '', 'usb-phone']) as command, \
              patch.object(app.Device, 'running_hdc_executable', return_value='studio-hdc.exe'), \
              patch.object(app.Device, 'screenshot', return_value=Image.new('RGB', (1080, 2504))), \
+             patch.object(app.Device, 'device_fingerprint', return_value='a' * 64) as fingerprint, \
              patch.object(self.ui.garden_alerts, 'bind') as bind:
             self.ui.check()
             finish_worker()
@@ -516,6 +701,8 @@ class InterfaceTests(unittest.TestCase):
             self.assertFalse(button.winfo_ismapped())
             self.assertIn('1080×2504', self.ui.status.get())
             bind.assert_called_once_with(app.sys.executable, 'usb-phone', connection_restored=True)
+            fingerprint.assert_called_once_with()
+            self.assertEqual(self.ui._manual_profile_connection[1:], ('usb-phone', 'a' * 64, (1080, 2504)))
         self.assertEqual(command.call_args_list, [
             call('list', 'targets'), call('list', 'targets'),
             call('start', '-r', timeout=12, executable='studio-hdc.exe'), call('list', 'targets'),
@@ -1107,8 +1294,12 @@ class InterfaceTests(unittest.TestCase):
                 image = Image.new('RGB', (1260, 2844), 'white')
                 image.save(folder / (label + '.jpg'))
                 return image
-            def recognize(self, *args): return '5555555555 6666666666'
-            def comment_region(self, image): return (0, 200, 1260, 2700)
+            def recognize(self, image, *args):
+                if image.size != (1260, 2500):
+                    raise AssertionError('account OCR must be confined to the verified list')
+                return '5555555555 6666666666'
+            def douyin_list(self, image, *, previous):
+                return app.DouyinList('sheet', (0, 200, 1260, 2700))
             def swipe(self, box): pass
         with patch('app.Device', Device), patch('app.time.sleep'):
             self.ui.collect()

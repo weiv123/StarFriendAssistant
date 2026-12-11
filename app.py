@@ -1,4 +1,6 @@
 import csv
+import io
+import hashlib
 import json
 import math
 import os
@@ -7,9 +9,11 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 import tkinter as tk
@@ -18,33 +22,39 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 import numpy as np
 from PIL import Image, ImageChops, ImageStat, ImageTk
 from farm import (FRIEND_REFRESH_SPEED, GARDEN_SWIPE_SPEED_RANGE, SEEDBAR_SCROLL_SPEED,
-                  FarmDeviceLocked, FarmRunner, FarmStopped, FarmVision, STAR_BUNDLE, VIRTUAL,
+                  FarmDeviceLocked, FarmRunner, FarmStopped, FarmVision, GardenPositionUnavailable, STAR_BUNDLE, VIRTUAL,
                   next_check_seconds, runner_next_check_seconds, run_scheduled_cycle)
 from diagnostics import AuditLog
 from friend_search import FriendSearch
-from page_positions import REFERENCE_SIZE, PagePositions, map_point
+from high_friend_list import HighFriendList
+from page_positions import REFERENCE_SIZE, PagePositions, legacy_farm_calibration_records, map_point
 from local_model_install import install as install_local_model, installed as local_model_installed
-from seedbar_calibration import seed_template_path
-from crops import (PRESETS, CHOICES, CUSTOM, ALL_FRIEND_CROPS, FRIEND_CROP_CHOICES,
-                   canonical_crop_name, template_path, save_template)
+from seedbar_calibration import save_device_seed, seed_template_path
+from crops import (PRESETS, CHOICES, CUSTOM, ALL_FRIEND_CROPS, canonical_crop_name, friend_crop_choices,
+                   friend_crop_sample_path, named_friend_crop, template_path, save_template)
 from scheduling import (HARVEST_REMINDER, LOCK_PAUSE_REMINDER, REMINDER_START_WINDOW, FarmRunLock, ScheduleError,
-                        arm_job, cancel_job, read_job)
+                        arm_job, cancel_job, mark_job_cancelled, read_job, unregister_job)
 from scheduled_run import execute_scheduled
 from harvest_reminder import (arm_harvest_reminder, arm_lock_pause_test, execute_harvest_reminder,
-                              reminder_test_data, reminder_test_pending, next_harvest_at)
+                              reminder_test_data, reminder_test_pending, next_harvest_at, remember_maturity_identity,
+                              active_automatic_reminder, arm_automatic_reminder, cancel_automatic_reminder,
+                              HarvestMaturityUnconfirmed)
 from version import __version__
-from garden_control import (close_star_after_planting, GardenControl, GardenCoordinator,
-                            RECOVERY_BACKOFF, RECOVERY_INTERVAL, run_scheduled_with_recovery)
+from garden_control import (close_star_after_planting, GardenControl, GardenCoordinator, WirelessGardenRecovery,
+                            FRIEND_REFRESH_INTERVAL_SECONDS, RECOVERY_BACKOFF, RECOVERY_INTERVAL,
+                            ManualPhoneRequest, run_scheduled_with_recovery)
 from garden_capture import GardenCapture, HELPER_PATH
 from garden_alerts import HDC_SERVER_HELP, HdcServerUnavailable, failure_help, is_connection_failure
 from garden_orders import GardenOrders, ORDER_SCROLL_SPEED, ORDER_SCROLL_SPEED_RANGE, OrderVision
 from screen_awake import ScreenAwake
+from extreme_farm import (ExtremeFarmEngine, ExtremeUnavailable, ExtremeConfigurationError,
+                          bind_profile, assert_no_extreme_pending)
 from douyin_monitor import (DOUYIN, DouyinMonitor, HdcClient, WolTcp, WolResponseError,
                             require_placement_capabilities, validate_placement,
                             placement_matches, placement_label)
 from wol_control import WolControlLock
 from wol_notifications import (NOTIFICATION_FORWARD_PORT, PhoneRejected, PhoneUnavailable, WolGardenAlerts,
-                               ensure_wol_forward, pair_phone, setup_harvest_subscription)
+                               ensure_wol_forward, pair_phone, setup_harvest_subscription, sync_pairing_target)
 from wol_qr_pairing import pair_phone_with_qr, qr_image
 from wol_push import PublicPushConfig, public_device_id
 
@@ -64,6 +74,23 @@ class AccountProblem(Exception):
 class ConfirmationUncertain(AccountProblem):
     """An add click may have been sent; do not retry automatically."""
 
+
+@dataclass(frozen=True)
+class DouyinList:
+    kind: str
+    box: tuple
+    chrome: bytes = b''
+
+    def continues(self, previous, size):
+        if self.kind != previous.kind:
+            return False
+        w, h = size
+        return (all(abs(a-b) <= tolerance for a, b, tolerance in
+                    zip(self.box, previous.box, (w*.05, h*.06, w*.05, h*.06)))
+                and (not previous.chrome or
+                     (len(self.chrome) == len(previous.chrome) and
+                      sum(abs(a-b) for a, b in zip(self.chrome, previous.chrome)) <= 8 * len(self.chrome))))
+
 def load_history(path):
     history = {}
     if not path.exists():
@@ -73,6 +100,11 @@ def load_history(path):
             if len(row) >= 3 and re.fullmatch(r'\d{10}', row[1]):
                 history[row[1]] = row[2]
     return history
+
+
+def valid_tcp_address(address):
+    return (isinstance(address, str) and re.fullmatch(r'[A-Za-z0-9._-]+:\d{1,5}', address)
+            and 0 < int(address.rsplit(':', 1)[1]) <= 65535)
 
 
 def load_tcp_history(path):
@@ -85,23 +117,32 @@ def load_tcp_history(path):
         return []
     unique = []
     for address in addresses:
-        if (isinstance(address, str) and re.fullmatch(r'[A-Za-z0-9._-]+:\d{1,5}', address)
-                and address not in unique):
+        if valid_tcp_address(address) and address not in unique:
             unique.append(address)
         if len(unique) == 10:
             break
     return unique
 
 
-def remember_tcp_address(path, address):
-    if not isinstance(address, str) or not re.fullmatch(r'[A-Za-z0-9._-]+:\d{1,5}', address):
-        return load_tcp_history(path)
-    history = [address] + [item for item in load_tcp_history(path) if item != address]
-    history = history[:10]
+def write_tcp_history(path, history):
     temporary = path.with_suffix('.tmp')
     temporary.write_text(json.dumps(history, ensure_ascii=False, indent=2), encoding='utf-8')
     temporary.replace(path)
     return history
+
+
+def remember_tcp_address(path, address):
+    history = load_tcp_history(path)
+    if not valid_tcp_address(address):
+        return history
+    return write_tcp_history(path, ([address] + [item for item in history if item != address])[:10])
+
+
+def forget_tcp_address(path, address):
+    history = load_tcp_history(path)
+    if address not in history:
+        return history
+    return write_tcp_history(path, [item for item in history if item != address])
 
 def should_skip(status, retry_errors=False):
     if status is None:
@@ -161,6 +202,24 @@ class NoAuthorizedUsbPhone(RuntimeError):
         super().__init__(message)
 
 
+class ManualPhoneWindow:
+    def __init__(self, stop, deadline):
+        self.stop, self.deadline = stop, deadline
+
+    def is_set(self):
+        return self.stop.is_set() or time.monotonic() >= self.deadline
+
+    def timeout(self, maximum):
+        remaining = self.deadline - time.monotonic()
+        if self.stop.is_set() or remaining <= 0:
+            raise FarmStopped('本次手机操作时间已结束，自动调度将继续。')
+        return min(maximum, remaining)
+
+    def wait(self, seconds):
+        remaining = max(0, self.deadline - time.monotonic())
+        return self.stop.wait(min(seconds, remaining)) or self.is_set()
+
+
 class Device:
     def __init__(self, hdc, ocr, address='', on_connected=None, *, log=None):
         self.hdc, self.ocr = hdc, ocr
@@ -171,9 +230,26 @@ class Device:
         self.log = log
         self.garden_capture = None
         self._page_positions = {}
+        self.verified_fingerprint = None
+        self._outfit_identity = None
+        self._farm_outfit_key = None
         self._friend_search = None
+        self.manual_window = None
+
+    def reload_page_positions(self):
+        changed = set()
+        for page, positions in self._page_positions.items():
+            previous = positions.values
+            positions.reload()
+            if positions.values != previous:
+                changed.add('farm' if page == 'farm_outfits' else page)
+        if 'star_search' in changed:
+            self._friend_search = None
+        return changed
 
     def command(self, *args, timeout=25, check_output=True, executable=None):
+        if self.manual_window is not None:
+            timeout = self.manual_window.timeout(timeout)
         cmd = [executable or self.hdc]
         if self.device:
             cmd += ['-t', self.device]
@@ -241,13 +317,15 @@ class Device:
             marker = '｜当前目标' if target == selected else ''
             self.log(f'HDC 设备｜{target}｜{transport}｜{state}{marker}')
 
-    def connect(self):
+    def connect(self, *, verify_screenshot=True):
         self.device = None
         self.screen_size = None
         self._page_positions.clear()
+        self.verified_fingerprint = None
+        self._outfit_identity = None
         self._friend_search = None
         if self.log is not None:
-            mode = f'TCP {self.address}' if self.address else 'USB'
+            mode = f'TCP {self.address}' if self.address else '自动发现（USB / 已连接的 TCP）'
             server_port = os.environ.get('OHOS_HDC_SERVER_PORT') or '未设置（HDC 默认值）'
             self.log(f'HDC 连接检查｜{mode}｜程序：{self.hdc}｜OHOS_HDC_SERVER_PORT：{server_port}')
         if self.address:
@@ -278,10 +356,11 @@ class Device:
         if len(targets) != 1:
             raise RuntimeError(f'需要恰好连接一台已授权手机，当前检测到 {len(targets)} 台。请检查 USB 调试和手机授权。')
         self.device = targets[0]
-        image = self._connection_step('获取验证截图', lambda: self.screenshot('connection', raw=True))
-        self.set_screen_size(image.size)
-        if self.address and self.on_connected:
-            self.on_connected(self.address)
+        if verify_screenshot:
+            image = self._connection_step('获取验证截图', lambda: self.screenshot('connection', raw=True))
+            self.set_screen_size(image.size)
+            if self.address and self.on_connected:
+                self.on_connected(self.address)
         return self.device
 
     def running_hdc_executable(self):
@@ -357,6 +436,46 @@ class Device:
                                                        log=None if page == 'farm_seedbar' else self.log)
         return self._page_positions[page]
 
+    def farm_view_identity(self):
+        """Verified phone and viewport; the transport address is not an identity."""
+        target, size = self.device, self.screen_size
+        if not target or not size:
+            return None
+        fingerprint = self.verified_fingerprint
+        if not fingerprint:
+            if self._outfit_identity is None or self._outfit_identity[0] != target:
+                try:
+                    fingerprint = self.device_fingerprint(timeout=2)
+                except (OSError, RuntimeError, subprocess.TimeoutExpired):
+                    fingerprint = None
+                if (self.device, self.screen_size) != (target, size):
+                    return None
+                self._outfit_identity = (target, fingerprint)
+            else:
+                fingerprint = self._outfit_identity[1]
+        if not isinstance(fingerprint, str) or not re.fullmatch(r'[0-9a-f]{64}', fingerprint):
+            return None
+        return fingerprint, size
+
+    def farm_outfit_positions(self):
+        """Only the confirmed outfit profiles follow the verified phone."""
+        identity = self.farm_view_identity()
+        if identity is None:
+            return None
+        fingerprint, size = identity
+        positions = self._page_positions.get('farm_outfits')
+        if positions is None or self._farm_outfit_key != identity:
+            positions = PagePositions(DATA, f'udid:{fingerprint}', size, 'farm_outfits')
+            self._page_positions['farm_outfits'] = positions
+            self._farm_outfit_key = identity
+        return positions
+
+    def legacy_farm_calibrations(self):
+        if self.farm_outfit_positions() is None:
+            return []
+        fingerprint, size = self._farm_outfit_key
+        return legacy_farm_calibration_records(DATA, fingerprint, size)
+
     def phone_point(self, point):
         return map_point(point, PHONE_SIZE, self.screen_size or PHONE_SIZE)
 
@@ -368,6 +487,72 @@ class Device:
             return self.command(*args, **kwargs)
         with self.garden_capture.input_guard(points):
             return self.command(*args, **kwargs)
+
+    def device_fingerprint(self, timeout=4):
+        try:
+            output = self.command('shell', 'bm', 'get', '--udid', timeout=timeout)
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
+            # Failed shell output can contain identifiers too.
+            detail = re.sub(r'(?i)[0-9a-f]{64}', '<UDID>', str(exc))
+            raise ConnectionError(f'读取 UDID 失败：{detail}') from None
+        matched = re.fullmatch(r'(?:udid of \w+ device is\s*:\s*)?([a-f0-9]{64})', output, re.I)
+        if not matched or len(set(matched[1].lower())) == 1:
+            raise ConnectionError('bm get --udid 未返回有效标识，请检查手机调试授权。')
+        return hashlib.sha256(matched[1].lower().encode('ascii')).hexdigest()
+
+    def connected_tcp_targets(self, timeout):
+        server = Device(self.hdc, self.ocr)
+        output = server.command('list', 'targets', '-v', timeout=timeout)
+        return {parts[0] for line in output.splitlines() if len(parts := line.split()) >= 3 and
+                parts[1:3] == ['TCP', 'Connected'] and valid_tcp_address(parts[0])}
+
+    def probe_wireless_target(self, address, connected, fingerprint, deadline, cancelled, log):
+        def command_timeout(limit):
+            if cancelled():
+                raise InterruptedError('用户暂停或关闭了自动恢复')
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError('候选验证达到时限')
+            return min(remaining, limit)
+
+        probe = Device(self.hdc, self.ocr, address)
+        opened = accepted = False
+        try:
+            if not connected:
+                result = probe.command('tconn', address, timeout=command_timeout(5.5))
+                opened = 'connect ok' in result.lower()
+                log('tconn 返回连接成功' if opened else '已发送 tconn，继续核验目标')
+            else:
+                log('HDC 列表已连接，直接核验目标')
+            probe.device = address
+            actual = probe.device_fingerprint(timeout=command_timeout(3))
+            same = actual == fingerprint
+            log(f'候选 UDID 指纹 {actual[:16]}｜原手机 {fingerprint[:16]}｜{"匹配" if same else "不匹配"}')
+            if not same:
+                raise ConnectionError('UDID 不匹配，跳过此地址')
+            log('开始验证当前截图')
+            probe.screenshot('connection', raw=True, timeout_for=command_timeout)
+            command_timeout(1)
+            probe.verified_fingerprint = actual
+            accepted = True
+            return probe
+        finally:
+            if opened and not accepted:
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    try:
+                        Device(self.hdc, self.ocr).command('tconn', address, '-remove', timeout=min(remaining, 1))
+                    except (RuntimeError, OSError, subprocess.TimeoutExpired):
+                        log('本轮新建的 HDC 连接清理未确认')
+
+    def adopt_wireless_target(self, probe):
+        self.screen_size = probe.screen_size
+        self.last_screenshot_timing = None
+        self._page_positions.clear()
+        self.verified_fingerprint = getattr(probe, 'verified_fingerprint', None)
+        self._outfit_identity = None
+        self._friend_search = None
+        self.address = self.device = probe.device
 
     def reconnect_expected(self, expected):
         try:
@@ -405,6 +590,47 @@ class Device:
             raise RuntimeError('前台窗口信息格式不正确。')
         return data
 
+    def foreground_window_layout(self):
+        """Fetch a fresh tree in one HDC request on a verified phone, or use the old protocol."""
+        fingerprint = self.verified_fingerprint
+        if not self.device or not isinstance(fingerprint, str) or not re.fullmatch(r'[0-9a-fA-F]{64}', fingerprint):
+            return self.window_layout()
+        scope = (self.hdc, self.device, fingerprint)
+        if getattr(self, '_legacy_foreground_layout_scope', None) == scope:
+            return self.window_layout()
+        token = os.urandom(12).hex()
+        path = f'/data/local/tmp/sfa_focus_{token}.json'
+        begin, end = f'SFA_FOCUS_{token}_BEGIN', f'SFA_FOCUS_{token}_END'
+        command = (f"uitest dumpLayout -p {path} && printf '\\n{begin}\\n' && "
+                   f"cat {path} && printf '\\n{end}\\n'; result=$?; rm -f {path}; exit $result")
+        try:
+            output = self.command('shell',command,timeout=8,check_output=False)
+            lines = output.splitlines()
+            if lines.count(begin) != 1 or lines.count(end) != 1:
+                if re.search(r'\bConnect server failed\b', output, re.I):
+                    raise HdcServerUnavailable(output)
+                raise ValueError('missing fresh foreground markers')
+            first, last = lines.index(begin), lines.index(end)
+            saved = [line for line in lines[:first]
+                     if re.fullmatch(r'DumpLayout saved to:\s*'+re.escape(path),line.strip())]
+            if first >= last or len(saved) != 1 or (self.hdc, self.device, self.verified_fingerprint) != scope:
+                raise ValueError('uncertain foreground response')
+            data = json.loads('\n'.join(lines[first+1:last]))
+            if not isinstance(data,dict):
+                raise ValueError('invalid foreground tree')
+            return data
+        except HdcServerUnavailable:
+            raise
+        except (OSError, RuntimeError, ValueError):
+            # Never reuse a prior tree. Older HDC shells can reject this form.
+            if (self.hdc, self.device, self.verified_fingerprint) != scope:
+                raise RuntimeError('读取前台时手机连接已变化。') from None
+            self._legacy_foreground_layout_scope = scope
+            data = self.window_layout()
+            if (self.hdc, self.device, self.verified_fingerprint) != scope:
+                raise RuntimeError('读取前台时手机连接已变化。')
+            return data
+
     @staticmethod
     def layout_nodes(node):
         if not isinstance(node, dict): return
@@ -431,7 +657,7 @@ class Device:
         return Device.focused_sceneboard_roots(data, 'SCBDesktop_Flex_Desktop')
 
     def foreground_bundles(self):
-        data = self.window_layout()
+        data = self.foreground_window_layout()
         if self.focused_sceneboard_roots(data, 'ScreenLockRootComponent'):
             raise FarmDeviceLocked()
         found = set()
@@ -527,12 +753,19 @@ class Device:
         return tuple(map(int, match.groups())) if match else None
 
     def comment_region(self, image, force=False):
+        return self.douyin_list(image, force=force).box
+
+    def douyin_list(self, image, *, force=False, previous=None):
         positions = self.page_positions('douyin_comments')
         width, height = image.size
+        nodes = list(self.foreground_nodes(DOUYIN))
+        if not nodes:
+            raise RuntimeError('未确认抖音在前台，请打开评论或消息列表后重试。')
         candidates = set()
-        for attrs in self.foreground_nodes(DOUYIN):
+        for attrs in nodes:
             if (str(attrs.get('scrollable', '')).lower() != 'true' or
-                    str(attrs.get('visible', 'true')).lower() == 'false'):
+                    str(attrs.get('visible', 'true')).lower() == 'false' or
+                    str(attrs.get('enabled', 'true')).lower() == 'false'):
                 continue
             box = self.node_box(attrs)
             if box is None:
@@ -542,48 +775,80 @@ class Device:
                     right - left >= width*.55 and height*.22 <= bottom - top <= height*.90
                     and bottom >= height*.68):
                 candidates.add(box)
-        if len(candidates) == 1:
-            box = candidates.pop()
-            positions.save(replace=force, scroll=box)
-            return box
-        if len(candidates) > 1:
-            # A comment sheet and the covered video can both expose scrollable nodes.
-            # Confirm the visible, centered comment count before choosing where to swipe.
-            top = round(height * .07)
-            header_image = image.crop((0, top, width, round(height * .75)))
-            tsv = self.recognize(header_image, 'comment_header', 'chi_sim+eng', '11', tsv=True)
-            header = self.comment_count_header(tsv, top, width, height)
-            if header is not None:
-                box = self.comment_box_below_header(candidates, header, width, height)
-                if box is not None:
-                    positions.save(replace=force, scroll=box)
-                    return box
-            raise RuntimeError('抖音页面有多个可能的滚动列表，未能确认评论区位置。请收起回复或其他面板后重试。')
-        # Locate a visible header when the list is drawn without UiTest nodes.
-        cached = None if force else positions.box('header')
-        regions = [(0, round(height*.07), width, round(height*.75))]
-        if cached and cached[2] <= width and cached[3] <= height:
-            regions.insert(0, cached)
-        for left, top, right, bottom in regions:
-            header = image.crop((left, top, right, bottom))
-            tsv = self.recognize(header, 'comment_header', 'chi_sim+eng', '11', tsv=True)
-            headers = set()
-            for row in tsv.splitlines():
-                fields = row.split('\t', 11)
-                if (len(fields) == 12 and fields[0] == '5' and
-                        re.search('评论|消息|私信', fields[11]) and all(s.isdecimal() for s in fields[6:10])):
-                    x, y, w, h = map(int, fields[6:10])
-                    headers.add((left+x, top+y, left+x+w, top+y+h))
-            if len(headers) == 1:
-                _, y, _, y2 = headers.pop()
-                box = (0, y2, width, round(height*.94))
-                positions.save(replace=force, scroll=box,
-                               header=(0, max(0, y-height//42), width, min(height, y2+height//42)))
-                return box
-        raise RuntimeError('未能唯一定位抖音评论或消息列表，请打开对应页面后重试。')
+        top = round(height*.035)
+        tsv = self.recognize(image.crop((0, top, width, round(height*.75))),
+                             'comment_header', 'chi_sim+eng', '11', tsv=True)
+        rows = self.douyin_ocr_rows(tsv, y_offset=top)
+        if any(re.fullmatch(r'(?:全部回复|回复详情|共\d+条回复)', label)
+               and abs((box[0]+box[2])/2-width/2) <= width*.12 for label, box in rows):
+            raise RuntimeError('检测到回复面板，请回到原评论列表后重试；未继续滑动。')
+        headers = [(kind, box) for caption, box in rows
+                   if (len(candidates) <= 1 or caption != '评论')
+                   and (kind := self.douyin_header_kind(caption, box, width, height))]
+        view = None
+        if len(headers) == 1:
+            kind, header = headers[0]
+            bottom = round(height * (.88 if kind == 'messages' else .94))
+            box = self.comment_box_below_header(candidates, header, width, height, limit=bottom)
+            if not candidates:
+                box = (0, header[3], width, bottom)
+            if box:
+                view = DouyinList(kind, box)
+        elif not headers:
+            view = self.douyin_detail_list(image, rows, candidates, previous)
+        if view is None:
+            raise RuntimeError('未能确认抖音的评论或消息列表。请关闭回复、键盘或其他面板后重试；未继续滑动。')
+        if previous is not None and not view.continues(previous, image.size):
+            raise RuntimeError('抖音列表已切换或位置变化过大，已停在当前屏，未继续滑动。')
+        # Stored geometry is for preview only; it never authorizes the next swipe.
+        positions.save(replace=force, scroll=view.box)
+        return view
+
+    def douyin_detail_list(self, image, rows, candidates, previous):
+        width, height = image.size
+        nav_left, nav_top = round(width*.64), round(height*.048)
+        nav = image.crop((nav_left, nav_top, round(width*.90), round(height*.10)))
+        nav_rows = self.douyin_ocr_rows(self.recognize(
+            nav, 'comment_nav', 'chi_sim+eng', '11', tsv=True), nav_left, nav_top)
+        follow = [box for label, box in nav_rows
+                  if re.fullmatch(r'(?:已|互相|加)?关注', label.strip('|｜,，。·'))]
+        if len(follow) != 1:
+            return None
+        # Check the fixed composer, not an occurrence of the same words in a comment.
+        footer_top = round(height*.89)
+        composer = image.crop((0, footer_top, round(width*.40), round(height*.94)))
+        footer_rows = self.douyin_ocr_rows(self.recognize(
+            composer, 'comment_composer', 'chi_sim+eng', '11', tsv=True), y_offset=footer_top)
+        prompts = [box for label, box in footer_rows
+                   if re.fullmatch(r'[\d@]*(?:说点什么|说点儿什么|写评论|写下你的评论)[.…。，!！]*', label)]
+        if len(prompts) != 1:
+            return None
+        nav_bottom = follow[0][3]
+        top = nav_bottom + round(height*.034)
+        bottom = prompts[0][1] - round(height*.017)
+        # An embedded comment list spans from below the author toolbar to above
+        # the persistent composer. Smaller reply lists do not cover both edges.
+        matches = {(l, max(t, top), r, min(b, bottom)) for l, t, r, b in candidates
+                   if top-height*.060 <= t <= top+height*.050 and b >= bottom-height*.035
+                   and l <= width*.12 and r >= width*.88}
+        if candidates and not matches:
+            return None
+        box = self.douyin_shared_box(matches, width, height) if matches else (0, top, width, bottom)
+        if box is None:
+            return None
+        signature = image.crop((round(width*.07), nav_top, round(width*.63), nav_bottom))
+        chrome = signature.convert('L').resize((32, 8), Image.Resampling.BILINEAR).tobytes()
+        view = DouyinList('detail', box, chrome)
+        replies = any(re.fullmatch(r'(?:回复|\d+(?:秒钟?|分钟?|小时|天|周|月|年)前[·•]?回复)', label)
+                      and .16*width <= bounds[0] <= .68*width
+                      and box[1] <= bounds[1] < box[3] and bounds[3]-bounds[1] <= height*.025
+                      for label, bounds in rows)
+        if replies or (matches and previous is not None and view.continues(previous, image.size)):
+            return view
+        return None
 
     @staticmethod
-    def comment_count_header(tsv, top, width, height):
+    def douyin_ocr_rows(tsv, x_offset=0, y_offset=0):
         lines = {}
         for row in tsv.splitlines():
             fields = row.split('\t', 11)
@@ -591,30 +856,44 @@ class Device:
                     or not all(part.isdecimal() for part in fields[6:10])):
                 continue
             x, y, w, h = map(int, fields[6:10])
-            lines.setdefault(tuple(fields[1:5]), []).append((x, top + y, x + w, top + y + h, fields[11]))
-        headers = []
+            lines.setdefault(tuple(fields[1:5]), []).append(
+                (x_offset+x, y_offset+y, x_offset+x+w, y_offset+y+h, fields[11]))
+        rows = []
         for words in lines.values():
             words.sort(key=lambda word: word[0])
             caption = re.sub(r'\s+', '', ''.join(word[4] for word in words))
-            if not re.fullmatch(r'[0-9]+(?:[.,][0-9]+)?[万亿]?条评论', caption):
-                continue
             left = words[0][0]
             right = max(word[2] for word in words)
             y = min(word[1] for word in words)
             bottom = max(word[3] for word in words)
-            if (abs((left + right) / 2 - width / 2) <= width * .12
-                    and 0 < right - left <= width * .42 and 0 < bottom - y <= height * .04):
-                headers.append((left, y, right, bottom))
-        return headers[0] if len(headers) == 1 else None
+            rows.append((caption, (left, y, right, bottom)))
+        return rows
 
     @staticmethod
-    def comment_box_below_header(candidates, header, width, height):
+    def douyin_header_kind(caption, box, width, height):
+        left, y, right, bottom = box
+        if not (0 < right-left <= width*.42 and 0 < bottom-y <= height*.04):
+            return None
+        centered = abs((left+right)/2-width/2) <= width*.12
+        if centered and re.fullmatch(r'(?:(?:[0-9]+(?:[.,][0-9]+)?[万亿]?)条)?评论', caption):
+            return 'sheet'
+        if y <= height*.13 and (centered or left <= width*.12) and re.fullmatch(
+                r'(?:消息|私信)(?:[（(]\d+[）)])?', caption):
+            return 'messages'
+        return None
+
+    @staticmethod
+    def comment_box_below_header(candidates, header, width, height, *, limit=None):
         title_bottom = header[3]
         # Allow a small margin for lists whose outer bounds include the title.
-        matches = [(left, max(top, title_bottom), right, min(bottom, round(height * .94)))
+        matches = [(left, max(top, title_bottom), right, min(bottom, limit or round(height * .94)))
                    for left, top, right, bottom in candidates
                    if header[1] - height * .04 <= top <= title_bottom + height * .12
                    and left <= header[0] and right >= header[2]]
+        return Device.douyin_shared_box(matches, width, height)
+
+    @staticmethod
+    def douyin_shared_box(matches, width, height):
         if not matches:
             return None
         # Nested nodes can describe the same sheet. Swipe inside their shared area.
@@ -636,7 +915,7 @@ class Device:
         self.garden_input(((x, start), (x, end)),
                           'shell', 'uitest', 'uiInput', 'swipe', str(x), str(start), str(x), str(end), '600')
 
-    def screenshot(self, label, *, raw=False):
+    def screenshot(self, label, *, raw=False, timeout_for=None):
         self.last_screenshot_timing = None
         started = time.perf_counter()
         if not raw and self.garden_capture is not None:
@@ -645,18 +924,27 @@ class Device:
             return image
         remote = '/data/local/tmp/star_friend_assistant.jpeg'
         local = DATA / (label + '.jpg')
-        self.command('shell', 'snapshot_display', '-f', remote)
-        captured = time.perf_counter()
-        self.command('file', 'recv', remote, str(local))
-        transferred = time.perf_counter()
-        with Image.open(local) as im:
-            self.set_screen_size(im.size)
-            image = im.convert('RGB')
+        def fetch(destination):
+            capture_limit = {'timeout': timeout_for(3)} if timeout_for else {}
+            self.command('shell', 'snapshot_display', '-f', remote, **capture_limit)
+            captured = time.perf_counter()
+            receive_limit = {'timeout': timeout_for(3)} if timeout_for else {}
+            self.command('file', 'recv', remote, str(destination), **receive_limit)
+            transferred = time.perf_counter()
+            with Image.open(destination) as im:
+                self.set_screen_size(im.size)
+                return im.convert('RGB'), captured, transferred
+
+        if timeout_for is None:
+            image, captured, transferred = fetch(local)
+        else:
+            with tempfile.TemporaryDirectory(dir=DATA) as temporary:
+                image, captured, transferred = fetch(Path(temporary) / local.name)
         self.last_screenshot_timing = (f'手机截图 {(captured-started)*1000:.0f}、传回 {(transferred-captured)*1000:.0f}、'
                                        f'解码 {(time.perf_counter()-transferred)*1000:.0f} 毫秒')
         return image
 
-    def recognize(self, im, name, language='eng', psm='6', whitelist=None, *, tsv=False):
+    def recognize(self, im, name, language='eng', psm='6', whitelist=None, *, tsv=False, timeout=30):
         path = DATA / (name + '.png')
         im.save(path)
         args = [self.ocr, str(path), 'stdout', '-l', language, '--psm', psm]
@@ -668,10 +956,32 @@ class Device:
         tessdata = Path(self.ocr).resolve().parent / 'tessdata'
         if tessdata.is_dir():
             environment['TESSDATA_PREFIX'] = str(tessdata)
-        p = subprocess.run(args, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=30, creationflags=NO_WINDOW, env=environment)
+        if self.manual_window is not None:
+            timeout = self.manual_window.timeout(timeout)
+        p = subprocess.run(args, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=timeout, creationflags=NO_WINDOW, env=environment)
         if p.returncode:
             raise RuntimeError('OCR 失败：' + (p.stderr or p.stdout or '没有错误详情'))
         return p.stdout or ''
+
+    def recognize_private(self, image, *, language='eng', psm=7, whitelist=None, tsv=False):
+        """Run OCR without publishing the input or OCR error text to diagnostics."""
+        args = [self.ocr, 'stdin', 'stdout', '-l', language, '--psm', str(psm)]
+        if whitelist:
+            args.extend(('-c', 'tessedit_char_whitelist=' + whitelist))
+        if tsv:
+            args.append('tsv')
+        env = os.environ.copy()
+        tessdata = Path(self.ocr).resolve().parent / 'tessdata'
+        if tessdata.is_dir():
+            env['TESSDATA_PREFIX'] = str(tessdata)
+        data = io.BytesIO()
+        image.save(data, format='PNG')
+        timeout = self.manual_window.timeout(15) if self.manual_window is not None else 15
+        result = subprocess.run(args, input=data.getvalue(), capture_output=True, env=env,
+                                timeout=timeout, creationflags=NO_WINDOW)
+        if result.returncode:
+            raise RuntimeError('资料页 OCR 失败，未保存图像。')
+        return result.stdout.decode('utf-8', errors='replace')
 
     def id_on_screen(self, im):
         region = im.crop((175, 780, 600, 880)).convert('L')
@@ -784,6 +1094,15 @@ class Device:
         except Exception as exc:
             raise ConfirmationUncertain(f'点击添加后检查失败：{exc}') from exc
 
+def local_model_logging_preference(directory):
+    """A scheduled job must not retain an old opt-in to saving screenshots."""
+    try:
+        saved = json.loads((Path(directory) / 'farm_settings.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        saved = None
+    return {'local_model_diagnostics': isinstance(saved, dict) and saved.get('local_model_diagnostics') is True}
+
+
 class App:
     WOL_ACTIONS = {
         'pair_wol': ('配对 WOL 推送', '首次使用或更换手机时扫码配对。请解锁手机并打开 WOL 的扫码绑定页面。普通循环运行中，此操作会排队。'),
@@ -796,14 +1115,18 @@ class App:
         'minutes': '回车或离开输入框保存。同种作物在下一轮检查时读取新值，当前倒计时继续。',
         'click_interval_ms': '回车或离开输入框保存，后续单点或下一组批量点击生效。',
         'friend_interval_ms': '回车或离开输入框保存，后续好友点击生效。',
-        'friend_crop': '下轮好友采集生效。指定作物需先录入成熟作物样本。',
-        'friend_fast_mode': '下轮好友采集生效。优先在确认过的种植区寻找剪刀。点击查看普通和快速模式的范围。',
+        'friend_refresh_interval_seconds': '回车、离开输入框或切换单位时保存。本轮结束时用新值计时。',
+        'friend_crop': '下轮好友采集生效。指定作物需先录入成熟样本，并假设整园是同一品种。命中一株后按剪刀数量和游戏剩余额度采集。',
+        'friend_crop_probe': '下轮好友采集生效。优先识别已校准地块的样本；不匹配或不可读时仍检查其他地块。',
+        'friend_fast_mode': '下轮好友采集生效。全部作物优先在确认过的种植区寻找剪刀；指定品种仍在全园数剪刀。',
         'device_batch': '勾选后保存，下一组点击生效。',
         'auto_recover': '勾选后保存，后续异常处理生效。关闭时也会停止待执行的异常重试。',
         'grid_model_beta': '勾选后保存，下次检测地块生效。',
         'local_seedbar_model': '普通循环下次定位时生效。首次请下载本地模型。',
+        'local_model_diagnostics': '保存后仅记录后续实际调用的本地模型，文件只留在本机。',
         'slow_mode': '勾选后保存，下次等待界面稳定时生效。',
         'friend_harvest': '下次启动种植时使用。运行中可单独启停好友采集，种植倒计时继续。',
+        'friend_harvest_high': '下次启动种植时使用，按高阶名单搜索；与普通等待采集互斥。',
         'auto_open': '下次启动种植时使用。',
         'scheduled': '下次启动种植时使用。已登记的 Windows 任务使用登记时的设置。',
         'close_star_after_planting': '下次启动种植时使用。',
@@ -822,6 +1145,7 @@ class App:
         'comments': ('采集评论', '暂停评论采集', '正在暂停评论采集…', 'collect', 'pause'),
         'add': ('开始添加', '暂停添加', '正在暂停添加…', 'start_add', 'pause'),
         'farm': ('开始种植', '暂停种植', '正在暂停种植…', 'start_farm', 'pause_farm'),
+        'extreme': ('开始极限种植', '停止极限种植', '正在停止极限种植…', 'start_extreme_farm', 'pause'),
         'friends': ('开始好友采集', '暂停好友采集', '正在暂停好友采集…', 'start_friend_loop', 'pause_friends'),
         'monitor': ('开始监听', '停止监听', '正在停止监听…', 'start_monitor', 'stop_monitor'),
         'away': ('开启外出收获提醒', '结束外出模式', '', 'start_harvest_reminder', 'end_harvest_reminder'),
@@ -829,6 +1153,9 @@ class App:
 
     def __init__(self, root):
         self.root = root
+        self.preview_device = None
+        self._manual_profile_connection = None
+        self.crop_preview_labels = []
         self.timers = set()
         self.list_revision = 0
         root.title(f'星空好友助手 v{__version__}')
@@ -887,12 +1214,18 @@ class App:
         ttk.Label(tcp, text='输入或选择地址后按回车检查连接，USB 留空').pack(side='left', padx=8)
         locate = ttk.Menubutton(tcp, text='重新识别页面位置')
         pages = tk.Menu(locate, tearoff=False)
-        for page in ('星空寻友', '我的花园', '花园订单', '好友花园', '好友列表', '抖音评论或消息'):
+        pages.add_command(label='识别范围图文说明…', command=self.show_page_redetect_guide)
+        pages.add_command(label='查看已保存位置与框选…', command=self.show_saved_previews)
+        pages.add_separator()
+        for page in self.PAGE_REDETECT_GUIDE:
             pages.add_command(label=page, command=lambda name=page: self.redetect_page(name))
         locate.configure(menu=pages)
         locate.pack(side='left', padx=8)
         buttons = ttk.Frame(top); buttons.pack(fill='x', pady=8)
+        ttk.Button(buttons, text='查看已保存样本与框选', command=self.show_saved_previews).pack(side='right', padx=4)
         ttk.Button(buttons, text='检查连接', command=self.check).pack(side='left', padx=(0, 8))
+        ttk.Button(buttons, text='立即重连', command=self.reconnect_garden).pack(side='left', padx=(0, 8))
+        ttk.Button(buttons, text='删除 TCP 历史', command=self.delete_tcp_history).pack(side='left', padx=(0, 8))
         self.make_task_button(buttons, 'comments').pack(side='left', padx=(0, 8))
         self.make_task_button(buttons, 'add').pack(side='left', padx=(0, 8))
         connection_status = ttk.Frame(top)
@@ -927,6 +1260,7 @@ class App:
         self.history_list = self.make_status_list(completed)
         ttk.Button(completed, text='查看详情', command=lambda: self.show_detail(self.history_list)).pack(anchor='w', pady=5)
         farm = ttk.Frame(self.tabs, padding=10); self.tabs.add(farm, text='自动种植')
+        self.build_extreme_tab()
         ttk.Label(farm, text='点击间隔、批量点击、自动恢复实时生效；成熟时间下轮检查生效。作物与启动模式在下次启动任务时生效。', wraplength=850).pack(anchor='w')
         crop_row = ttk.Frame(farm); crop_row.pack(fill='x', pady=8)
         ttk.Label(crop_row, text='循环作物：').pack(side='left')
@@ -938,6 +1272,7 @@ class App:
         self.farm_minutes = tk.StringVar(value='')
         minutes_entry = ttk.Entry(crop_row, textvariable=self.farm_minutes, width=8)
         minutes_entry.pack(side='left')
+        self.add_crop_preview(crop_row, 'farm')
         speed_row = ttk.Frame(farm); speed_row.pack(fill='x', pady=4)
         ttk.Label(speed_row, text='点击间隔（毫秒）：').pack(side='left')
         self.farm_interval_ms = tk.StringVar(value='600')
@@ -948,18 +1283,24 @@ class App:
         self.farm_auto_open = tk.BooleanVar(value=True)
         self.farm_grid_model_beta = tk.BooleanVar(value=False)
         self.farm_local_seedbar_model = tk.BooleanVar(value=False)
+        self.farm_local_model_diagnostics = tk.BooleanVar(value=False)
         self.model_download_status = tk.StringVar(value='本地模型已安装' if local_model_installed(DATA) else '本地模型未安装')
         self.model_download_cancel = threading.Event()
         self.model_download_running = False
         self.farm_slow_mode = tk.BooleanVar(value=False)
         self.farm_schedule = tk.BooleanVar(value=False)
         self.farm_friend_harvest = tk.BooleanVar(value=False)
+        self.farm_friend_harvest_high = tk.BooleanVar(value=False)
         self.farm_close_star = tk.BooleanVar(value=False)
         self.farm_burn_in_capture = tk.BooleanVar(value=False)
         self.farm_overlay_when_closed = tk.BooleanVar(value=False)
         self.farm_friend_interval_ms = tk.StringVar(value='100')
+        self.farm_friend_refresh_value = tk.StringVar(value=f'{FRIEND_REFRESH_INTERVAL_SECONDS / 60:g}')
+        self.farm_friend_refresh_unit = tk.StringVar(value='分钟')
         self.farm_friend_crop = tk.StringVar(value=ALL_FRIEND_CROPS)
         self.farm_friend_fast_mode = tk.BooleanVar(value=False)
+        self.farm_friend_high_record = tk.BooleanVar(value=False)
+        self.farm_friend_crop_probe = tk.BooleanVar(value=False)
         for key, (_, default, _) in self.SWIPE_SETTINGS.items():
             setattr(self, key, tk.StringVar(value=str(default)))
         self.make_swipe_speed_entry(speed_row, 'seedbar_scroll_speed')
@@ -968,8 +1309,10 @@ class App:
         ttk.Checkbutton(farm, text='检查前台并尝试自动打开鸿蒙星空（需要手机解锁）', variable=self.farm_auto_open, command=lambda: self.save_farm_preference('auto_open')).pack(anchor='w')
         ttk.Checkbutton(farm, text='地块视觉补识别（Beta）', variable=self.farm_grid_model_beta,
                         command=lambda: self.save_farm_preference('grid_model_beta')).pack(anchor='w')
-        ttk.Checkbutton(farm, text='定位失败时使用本地模型（作物栏）', variable=self.farm_local_seedbar_model,
+        ttk.Checkbutton(farm, text='本地模型辅助定位作物栏与地块', variable=self.farm_local_seedbar_model,
                         command=lambda: self.save_farm_preference('local_seedbar_model')).pack(anchor='w')
+        ttk.Checkbutton(farm, text='保存本地模型诊断（仅本机）', variable=self.farm_local_model_diagnostics,
+                        command=lambda: self.save_farm_preference('local_model_diagnostics')).pack(anchor='w')
         model_row = ttk.Frame(farm)
         model_row.pack(anchor='w')
         ttk.Button(model_row, text='下载本地模型', command=self.download_local_model).pack(side='left')
@@ -981,6 +1324,8 @@ class App:
         friend_row = ttk.Frame(farm); friend_row.pack(fill='x', pady=4)
         ttk.Checkbutton(friend_row, text='种植等待时自动采集好友', variable=self.farm_friend_harvest, command=lambda: self.save_farm_preference('friend_harvest')).pack(side='left')
         self.make_swipe_speed_entry(friend_row, 'friend_refresh_speed')
+        ttk.Checkbutton(farm, text='等待时采集高阶好友', variable=self.farm_friend_harvest_high,
+                        command=lambda: self.save_farm_preference('friend_harvest_high')).pack(anchor='w')
         ttk.Checkbutton(farm, text='防烧屏兼容模式（手机授权后，种植识别排除 WOL 悬浮窗）',
                         variable=self.farm_burn_in_capture,
                         command=lambda: self.save_farm_preference('burn_in_capture')).pack(anchor='w')
@@ -990,34 +1335,52 @@ class App:
                                              variable=self.farm_overlay_when_closed, command=lambda: self.save_farm_preference('overlay_when_star_closed'))
         self.overlay_check.pack(anchor='w', padx=(22, 0))
         def sync_close_star(*_):
-            if self.farm_friend_harvest.get():
-                if self.farm_close_star.get():
-                    self.farm_close_star.set(False)
-                self.close_star_check.state(['disabled'])
-            else:
-                self.close_star_check.state(['!disabled'])
             monitoring = getattr(self, 'monitor', None)
             self.overlay_check.state(['!disabled'] if self.farm_close_star.get()
                                      and not (monitoring and monitoring.running) else ['disabled'])
-        self.farm_friend_harvest.trace_add('write', sync_close_star)
         self.farm_close_star.trace_add('write', sync_close_star)
         ttk.Label(friend_row, text='自动识别数量').pack(side='left', padx=(12, 0))
         ttk.Label(friend_row, text='好友间隔（毫秒）：').pack(side='left', padx=(12, 0))
         friend_entry = ttk.Entry(friend_row, textvariable=self.farm_friend_interval_ms, width=6)
         friend_entry.pack(side='left')
+        refresh_row = ttk.Frame(farm); refresh_row.pack(fill='x', pady=3)
+        ttk.Label(refresh_row, text='刷新好友间隔：').pack(side='left')
+        refresh_entry = ttk.Entry(refresh_row, textvariable=self.farm_friend_refresh_value, width=7)
+        refresh_entry.pack(side='left')
+        refresh_unit = ttk.Combobox(refresh_row, textvariable=self.farm_friend_refresh_unit,
+                                    values=('秒', '分钟'), state='readonly', width=5)
+        refresh_unit.pack(side='left', padx=4)
+        refresh_unit.bind('<<ComboboxSelected>>', lambda _: self.save_farm_preference('friend_refresh_interval_seconds'))
         friend_crop_row = ttk.Frame(farm); friend_crop_row.pack(fill='x', pady=4)
         ttk.Label(friend_crop_row, text='采集作物：').pack(side='left')
-        friend_crop = ttk.Combobox(friend_crop_row, textvariable=self.farm_friend_crop,
-                                  values=FRIEND_CROP_CHOICES, state='readonly', width=14)
-        friend_crop.pack(side='left')
-        friend_crop.bind('<<ComboboxSelected>>', lambda _: self.save_farm_preference('friend_crop'))
+        self.friend_crop_box = ttk.Combobox(friend_crop_row, textvariable=self.farm_friend_crop,
+                                           postcommand=self.refresh_friend_crop_choices, state='readonly', width=18)
+        self.friend_crop_box.pack(side='left')
+        self.friend_crop_box.bind('<<ComboboxSelected>>', lambda _: self.save_farm_preference('friend_crop'))
         ttk.Button(friend_crop_row, text='录入成熟作物样本', command=self.capture_friend_crop).pack(side='left', padx=8)
+        ttk.Button(friend_crop_row, text='新增采集作物', command=self.add_friend_crop).pack(side='left')
+        self.add_crop_preview(friend_crop_row, 'friend')
+        ttk.Button(friend_crop_row, text='查看已保存样本与框选', command=self.show_saved_previews).pack(side='left', padx=4)
         friend_mode_row = ttk.Frame(farm); friend_mode_row.pack(fill='x', pady=3)
         ttk.Checkbutton(friend_mode_row, text='快速模式', variable=self.farm_friend_fast_mode,
                         command=lambda: self.save_farm_preference('friend_fast_mode')).pack(side='left')
         self.make_help_icon(friend_mode_row, '好友采集识别范围', self.FARM_TIMING['friend_fast_mode'],
                             action=self.show_friend_region_comparison).pack(side='left', padx=(2, 5))
         ttk.Button(friend_mode_row, text='框选识别范围', command=self.capture_friend_region).pack(side='left')
+        ttk.Checkbutton(friend_mode_row, text='固定一株预筛', variable=self.farm_friend_crop_probe,
+                        command=lambda: self.save_farm_preference('friend_crop_probe')).pack(side='left', padx=(10, 4))
+        self.make_help_icon(friend_mode_row, '固定一株预筛', self.FARM_TIMING['friend_crop_probe']).pack(side='left')
+        ttk.Button(friend_mode_row, text='设置预筛位置', command=self.capture_friend_probe).pack(side='left', padx=4)
+        high_row = ttk.Frame(farm); high_row.pack(fill='x')
+        ttk.Checkbutton(high_row, text='拜访过程中记录高阶用户ID', variable=self.farm_friend_high_record,
+                        command=lambda: self.save_farm_preference('friend_high_record')).pack(side='left')
+        ttk.Button(high_row, text='框选星球样式', command=self.capture_high_planet).pack(side='left', padx=4)
+        ttk.Button(high_row, text='框选资料识别区域', command=self.capture_profile_regions).pack(side='left', padx=4)
+        ttk.Button(high_row, text='管理高阶好友名单', command=self.show_high_friends).pack(side='left')
+        ttk.Button(high_row, text='设置采后复访间隔', command=self.configure_high_friend_cooldown).pack(side='left', padx=4)
+        manual_profile_row = ttk.Frame(farm); manual_profile_row.pack(fill='x', pady=3)
+        ttk.Button(manual_profile_row, text='录入当前好友资料', command=self.capture_current_friend_profile).pack(side='left')
+        ttk.Label(manual_profile_row, text='先在手机打开个人资料页；只读取 ID 和名称，不点击或退出页面。').pack(side='left', padx=6)
         ttk.Label(farm, text='识别小剪刀数量，先单点确认，再按剩余数量连点（默认间隔 100 毫秒）。每组截图核验；组内仍可能误触，请先观察实机。间隔 50～3000 毫秒，失去焦点或回车即保存。', wraplength=850).pack(anchor='w')
         custom_row = ttk.Frame(farm); custom_row.pack(fill='x', pady=4)
         ttk.Label(custom_row, text='自定义名称：').pack(side='left')
@@ -1048,17 +1411,32 @@ class App:
                 self.farm_auto_open.set(bool(settings.get('auto_open', True)))
                 self.farm_grid_model_beta.set(bool(settings.get('grid_model_beta', False)))
                 self.farm_local_seedbar_model.set(bool(settings.get('local_seedbar_model', False)))
+                self.farm_local_model_diagnostics.set(settings.get('local_model_diagnostics') is True)
                 self.farm_slow_mode.set(bool(settings.get('slow_mode', False)))
                 self.farm_schedule.set(bool(settings.get('scheduled', False)))
-                self.farm_friend_harvest.set(bool(settings.get('friend_harvest', False)))
+                self.farm_friend_harvest_high.set(settings.get('friend_harvest_high') is True)
+                self.farm_friend_harvest.set(bool(settings.get('friend_harvest', False))
+                                             and not self.farm_friend_harvest_high.get())
                 self.farm_friend_interval_ms.set(str(settings.get('friend_interval_ms', 100)))
+                seconds = settings.get('friend_refresh_interval_seconds', FRIEND_REFRESH_INTERVAL_SECONDS)
+                unit = settings.get('friend_refresh_unit', '分钟')
+                if (isinstance(seconds, (int, float)) and not isinstance(seconds, bool) and
+                        1 <= seconds <= 86400 and unit in ('秒', '分钟')):
+                    self.farm_friend_refresh_unit.set(unit)
+                    self.farm_friend_refresh_value.set(f'{seconds / (60 if unit == "分钟" else 1):.12g}')
                 self.farm_friend_fast_mode.set(settings.get('friend_fast_mode') is True)
+                self.farm_friend_high_record.set(settings.get('friend_high_record') is True)
+                self.farm_friend_crop_probe.set(settings.get('friend_crop_probe') is True)
                 friend_crop_name = settings.get('friend_crop', ALL_FRIEND_CROPS)
-                if friend_crop_name in FRIEND_CROP_CHOICES:
+                try:
+                    if friend_crop_name != ALL_FRIEND_CROPS:
+                        friend_crop_sample_path(DATA, friend_crop_name)
                     self.farm_friend_crop.set(friend_crop_name)
+                except (TypeError, ValueError):
+                    pass
                 for key, (_, default, _) in self.SWIPE_SETTINGS.items():
                     getattr(self, key).set(str(settings.get(key, default)))
-                self.farm_close_star.set(bool(settings.get('close_star_after_planting', False)) and not self.farm_friend_harvest.get())
+                self.farm_close_star.set(bool(settings.get('close_star_after_planting', False)))
                 self.farm_overlay_when_closed.set(bool(settings.get('overlay_when_star_closed', False)))
                 self.farm_burn_in_capture.set(bool(settings.get('burn_in_capture', False)))
                 self.farm_auto_recover.set(bool(settings.get('auto_recover', True)))
@@ -1072,7 +1450,8 @@ class App:
         ttk.Label(timing_row, textvariable=self.farm_settings_status, wraplength=690).pack(side='left')
         ttk.Button(timing_row, text='ⓘ 生效时机', command=self.show_farm_timing).pack(side='left', padx=8)
         for entry, key in ((minutes_entry, 'minutes'), (speed_entry, 'click_interval_ms'),
-                           (friend_entry, 'friend_interval_ms'), (name_entry, 'custom_name')):
+                           (friend_entry, 'friend_interval_ms'), (name_entry, 'custom_name'),
+                           (refresh_entry, 'friend_refresh_interval_seconds')):
             entry.bind('<FocusOut>', lambda event, key=key: self.save_farm_preference(key))
             entry.bind('<Return>', lambda event, key=key: self.save_farm_preference(key))
         row = ttk.Frame(farm); row.pack(anchor='w', pady=12)
@@ -1116,6 +1495,7 @@ class App:
         self.update_screen_awake(save=False)
         friend_actions = ttk.Frame(farm); friend_actions.pack(anchor='w', pady=(0, 6))
         self.make_task_button(friend_actions, 'friends').pack(side='left')
+        ttk.Button(friend_actions, text='开始搜索高阶好友并采集', command=self.start_high_friend_loop).pack(side='left', padx=4)
         ttk.Label(friend_actions, text='可与种植同时启用；连续无可采集好友时等待 2 分钟。').pack(side='left', padx=8)
         self.schedule_status = tk.StringVar(value='')
         ttk.Label(farm, textvariable=self.schedule_status, wraplength=850).pack(anchor='w')
@@ -1237,12 +1617,133 @@ class App:
         button.bind('<Unmap>', hide)
         return button
 
+    def build_extreme_tab(self):
+        panel = ttk.Frame(self.tabs, padding=10)
+        self.tabs.add(panel, text='极限种植')
+        self.extreme_crop = tk.StringVar(value='彩色向日葵')
+        self.extreme_interval_ms = tk.StringVar(value='50')
+        self.extreme_status = tk.StringVar(value='未运行。先绑定当前手机；绑定只保存在本机，不随发布包分发。')
+        try:
+            settings = json.loads((DATA / 'extreme_ui.json').read_text(encoding='utf-8'))
+            if settings.get('crop') in PRESETS:
+                self.extreme_crop.set(settings['crop'])
+            self.extreme_interval_ms.set(str(settings.get('interval_ms', 50)))
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+        ttk.Label(panel, text='独立实验流程，仅适配已绑定的这台手机、24 块土地及当前布局。与普通种植、好友采集互斥。', wraplength=800).pack(anchor='w')
+        ttk.Label(panel, text='先在自己的花园居中显示地块，再绑定手机。固定点加游戏结果回执，异常才恢复；停止在已发送的一组触摸结束后生效。', wraplength=800).pack(anchor='w', pady=8)
+        options = ttk.Frame(panel); options.pack(fill='x', pady=8)
+        ttk.Label(options, text='循环作物：').pack(side='left')
+        ttk.Combobox(options, textvariable=self.extreme_crop, values=tuple(PRESETS), state='readonly', width=20).pack(side='left')
+        ttk.Label(options, text='点击间隔（毫秒）：').pack(side='left', padx=8)
+        ttk.Entry(options, textvariable=self.extreme_interval_ms, width=8).pack(side='left')
+        actions = ttk.Frame(panel); actions.pack(fill='x', pady=8)
+        ttk.Button(actions, text='绑定当前手机', command=self.bind_extreme_phone).pack(side='left', padx=(0, 8))
+        self.make_task_button(actions, 'extreme').pack(side='left')
+        ttk.Button(actions, text='只读清点订单', command=self.count_extreme_orders).pack(side='left', padx=8)
+        ttk.Label(panel, textvariable=self.extreme_status, wraplength=800).pack(anchor='w', pady=8)
+
+    def bind_extreme_phone(self):
+        if self.running or self.scheduled_farm_running or self.harvest_reminder_active:
+            messagebox.showinfo('极限种植', '请先停止当前任务和外出模式，再绑定手机。'); return False
+        if not messagebox.askyesno('绑定极限种植手机', '只为当前手机保存固定点配置。请确认当前是自己的花园，24 块土地、默认居中视角；以后换手机或布局需要重新绑定。继续？', default='no'):
+            return False
+        def work(device):
+            with FarmRunLock(DATA):
+                self.require_garden_automation()
+                device.connect()
+                bind_profile(DATA, device, probe_point=(425, 1179), plot_count=24)
+                self.events.put(('extreme_status', '已绑定当前手机。固定点配置仅保存在本机。'))
+                self.log('极限种植：已保存当前手机的独立绑定。')
+        return self.launch(work, task='extreme')
+
+    def extreme_worker(self, device, crop, interval_ms, *, run_once=False, orders_only=False):
+        """The real UI worker, also used for a controlled single-cycle acceptance test."""
+        with FarmRunLock(DATA):
+            self.require_garden_automation()
+            target = device.connect()
+            engine = ExtremeFarmEngine(device, ROOT / 'assets' / 'farm', DATA, crop,
+                PRESETS[crop][0], template_path(ROOT, DATA, crop), self.stop, self.log,
+                seedbar_scroll_speed=800, click_interval=interval_ms / 1000)
+            self.start_screen_awake(device, target)
+            try:
+                def count_orders():
+                    count = engine.check_orders()
+                    self.events.put(('extreme_status', f'订单总数 {count["total"]}，可完成 {count["ready"]}，刷新中 {count["refreshing"]}；只读，未提交订单。'))
+                if orders_only:
+                    count_orders()
+                    return
+                failures = 0
+                while not self.stop.is_set():
+                    try:
+                        result = engine.run_cycle()
+                    except ExtremeConfigurationError:
+                        raise
+                    except (ExtremeUnavailable, OSError, subprocess.SubprocessError) as exc:
+                        if run_once or self.stop.is_set():
+                            raise
+                        failures += 1
+                        delay = min(60, 5 * failures)
+                        status = f'本轮未完成：{exc}；保留待确认记录，{delay} 秒后自动复查。'
+                        self.events.put(('extreme_status', status))
+                        self.log('极限种植：' + status)
+                        if self.stop.wait(delay):
+                            break
+                        continue
+                    failures = 0
+                    crop_due = time.monotonic() + result.next_check_seconds
+                    order_first = (result.order_seconds is not None
+                                   and 0 < result.order_seconds < result.next_check_seconds)
+                    wait = result.order_seconds if order_first else result.next_check_seconds
+                    status = (f'本轮 {result.elapsed_seconds:.1f} 秒，截图 {result.screenshots} 张；'
+                              f'{result.state}；下次检查 {wait:.1f} 秒后；'
+                              f'订单刷新：{result.order_seconds if result.order_seconds is not None else "未读清"} 秒。')
+                    self.events.put(('extreme_status', status))
+                    if run_once or self.stop.wait(max(1, wait)):
+                        break
+                    if order_first and not self.stop.is_set():
+                        # This wake is for the read-only list, not a second crop probe.
+                        try:
+                            count_orders()
+                        except ExtremeConfigurationError:
+                            raise
+                        except (FarmStopped, OSError, subprocess.SubprocessError) as exc:
+                            self.log(f'极限种植：本次订单清点未确认，不提交；保留作物计划：{exc}')
+                        if self.stop.wait(max(0, crop_due - time.monotonic())):
+                            break
+            except Exception as exc:
+                self.events.put(('extreme_status', f'极限种植未完成：{exc}'))
+                raise
+            finally:
+                self.screen_awake.stop()
+
+    def count_extreme_orders(self):
+        return self.start_extreme_farm(run_once=True, orders_only=True)
+
+    def start_extreme_farm(self, *, run_once=False, orders_only=False):
+        if self.running or self.scheduled_farm_running or self.harvest_reminder_active:
+            messagebox.showinfo('极限种植', '请先停止普通种植、好友采集或其他任务，并结束外出模式。'); return False
+        crop = self.extreme_crop.get()
+        try:
+            interval = int(self.extreme_interval_ms.get())
+            if crop not in PRESETS or not 50 <= interval <= 3000:
+                raise ValueError('请选择内置作物，点击间隔设置为 50～3000 毫秒。')
+            if not template_path(ROOT, DATA, crop).is_file():
+                raise ValueError('缺少作物图标，请先在普通种植页面采集该作物图标。')
+            if not self.update_screen_awake(save=False):
+                return False
+            DATA.mkdir(parents=True, exist_ok=True)
+            (DATA / 'extreme_ui.json').write_text(json.dumps({'crop': crop, 'interval_ms': interval}, ensure_ascii=False), encoding='utf-8')
+        except (OSError, ValueError) as exc:
+            messagebox.showerror('极限种植', str(exc)); return False
+        return self.launch(lambda device: self.extreme_worker(device, crop, interval, run_once=run_once, orders_only=orders_only), task='extreme')
+
     def show_farm_timing(self):
         messagebox.showinfo('种植设置何时生效',
             '可在倒计时时修改\n点击间隔、滑动速度、批量点击、慢速兼容、地块补识别、异常恢复和常亮。'
             '同种作物的成熟时间下一轮读取。\n\n'
             '下次启动种植时生效\n换作物、自动打开或关闭星空、悬浮窗联动、定时运行和等待时自动采集好友。\n\n'
-            '连接检查、重新识别页面和采集作物图标需要等待当前手机任务结束。手动清点订单可排队。',
+            '手机识别与连接检查可在普通花园循环的空档执行。手动清点订单可排队。',
             parent=self.root)
 
     def make_swipe_speed_entry(self, parent, key):
@@ -1260,7 +1761,7 @@ class App:
         return button
 
     def task_button_state(self, task):
-        if task in ('comments', 'add'):
+        if task in ('comments', 'add', 'extreme'):
             active = self.running and self.foreground_task == task
         elif task == 'farm' and self.scheduled_farm_running:
             active = True
@@ -1365,15 +1866,83 @@ class App:
         self.update_farm_icon_status()
         self.save_farm_preference('crop')
 
+    def friend_crop_choices(self):
+        return friend_crop_choices(DATA)
+
+    def refresh_friend_crop_choices(self):
+        choices = self.friend_crop_choices()
+        selected = self.farm_friend_crop.get()
+        self.friend_crop_box['values'] = choices if selected in choices else (*choices, selected)
+
+    def crop_preview(self, kind):
+        if kind == 'friend':
+            crop = self.farm_friend_crop.get()
+            if crop == ALL_FRIEND_CROPS:
+                return None, '全部作物'
+            path = friend_crop_sample_path(DATA, crop)
+            return (path, '成熟作物样本') if path.is_file() else (None, '未录入成熟样本')
+
+        crop = self.farm_crop.get()
+        if crop not in CHOICES:
+            return None, '请选择作物'
+        name = self.farm_custom_name.get().strip() if crop == CUSTOM else crop
+        device = self.preview_device
+        if (name and device is not None and device.device and device.screen_size and
+                device.address == self.tcp_address.get().strip() and device.hdc == self.hdc.get()):
+            path = seed_template_path(PagePositions(DATA, device.device, device.screen_size, 'farm_seedbar'), name)
+            if path.is_file():
+                return path, '当前设备图标'
+        path = template_path(ROOT, DATA, crop)
+        return (path, '基准图标') if path.is_file() else (None, '未采集种子图标')
+
+    def crop_preview_state(self, kind):
+        try:
+            path, caption = self.crop_preview(kind)
+            return path, caption, path.stat().st_mtime_ns if path is not None else None
+        except (OSError, ValueError):
+            return None, '识别图片无法读取', None
+
+    def add_crop_preview(self, parent, kind):
+        label = ttk.Label(parent, compound='left', cursor='hand2', takefocus=True)
+        label.bind('<Button-1>', lambda _: self.show_current_crop_preview(kind))
+        label.bind('<Return>', lambda _: self.show_current_crop_preview(kind))
+        label.pack(side='left', padx=8)
+        self.crop_preview_labels.append((label, kind))
+
+    def refresh_crop_previews(self):
+        for label, kind in self.crop_preview_labels:
+            state = self.crop_preview_state(kind)
+            if state == getattr(label, 'preview_state', None):
+                continue
+            path, caption, _ = state
+            photo = None
+            if path is not None:
+                try:
+                    with Image.open(path) as image:
+                        image = image.convert('RGBA')
+                        if kind == 'friend':
+                            image = image.resize((72, 56), Image.Resampling.NEAREST)
+                        else:
+                            image.thumbnail((72, 56), Image.Resampling.LANCZOS)
+                        photo = ImageTk.PhotoImage(image, master=label)
+                except OSError:
+                    caption = '识别图片无法读取'
+            label.configure(image=photo or '', text='  ' + caption)
+            label.image = photo
+            label.preview_state = state
+
     def update_farm_icon_status(self):
         crop = self.farm_crop.get()
         if crop not in CHOICES:
             self.farm_icon_status.set('请选择作物。'); return
-        available = template_path(ROOT, DATA, crop).is_file()
-        icon_status = '基准图标可用' if available else '请为当前设备采集图标'
+        path, icon_status = self.crop_preview('farm')
+        if path is None:
+            icon_status = '请为当前设备采集图标'
         if crop in PRESETS and PRESETS[crop][0] is None and not self.farm_minutes.get().strip():
             icon_status += '。请填写游戏显示的成熟时间。'
-        self.farm_icon_status.set(f'{crop} 图标：{icon_status}')
+        status = f'{crop} 图标：{icon_status}'
+        if status != self.farm_icon_status.get():
+            self.farm_icon_status.set(status)
 
     def download_local_model(self):
         if self.model_download_running:
@@ -1403,6 +1972,120 @@ class App:
                 self.events.put(('model_download_done', None))
         threading.Thread(target=work, daemon=True, name='local-model-download').start()
 
+    def launch_garden_tool(self, title, work, *, prepare=None, seconds=12, return_from=None, repair_garden=False,
+                           connect_standalone=True):
+        control = self.garden_control
+        if control is None:
+            def standalone(device):
+                with FarmRunLock(DATA):
+                    if connect_standalone:
+                        device.connect()
+                    work(device)
+            return self.launch(standalone)
+
+        def pinned_view(device, deadline):
+            # Limit these commands without affecting the active device or wake worker.
+            pinned = Device(device.hdc, device.ocr, log=self.log)
+            pinned.device, pinned.screen_size = device.device, device.screen_size
+            pinned.verified_fingerprint = getattr(device, 'verified_fingerprint', None)
+            identity = getattr(device, '_outfit_identity', None)
+            if identity and identity[0] == device.device and identity[1]:
+                pinned._outfit_identity = identity
+            pinned.manual_window = ManualPhoneWindow(self.stop, deadline)
+            return pinned
+
+        def on_phone(device, deadline):
+            try:
+                return work(pinned_view(device, deadline))
+            finally:
+                if prepare:
+                    control.position_refresh_requested.set()
+
+        def restore(device, deadline):
+            if device.garden_capture is not None:
+                self.log('防烧屏兼容模式下，请回到自己的花园，避免悬浮窗挡住返回按钮。')
+            else:
+                self.return_from_manual_page(pinned_view(device, deadline), return_from)
+
+        def request_preparation(request, until):
+            self.events.put(('manual_phone_prepare', (title, prepare, request, until)))
+
+        def report(message):
+            self.events.put(('manual_phone_result', (title, message)))
+
+        request = ManualPhoneRequest(on_phone, report, seconds, request_preparation if prepare else None,
+                                     restore if return_from else None, repair_garden=repair_garden)
+        if not control.request_manual_phone(request):
+            messagebox.showinfo(title, '手机尚未就绪，或已有手动操作在等待，请稍后重试。')
+            return False
+        self.log(f'{title}已排队，等待当前手机步骤结束。')
+        return True
+
+    def show_manual_phone_prepare(self, title, instructions, request, deadline):
+        if request.ready.is_set() or time.monotonic() >= deadline:
+            return
+        window = self.dialog_window(title, transient=True)
+        ttk.Label(window, text=instructions, wraplength=395).pack(padx=20, pady=(16, 8))
+        status = ttk.Label(window)
+        status.pack(padx=20)
+        buttons = ttk.Frame(window)
+        buttons.pack(pady=14)
+
+        def answer(confirmed):
+            if not request.ready.is_set():
+                request.answer(confirmed and time.monotonic() < deadline)
+            window.destroy()
+
+        ttk.Button(buttons, text='页面已就绪，继续', command=lambda: answer(True)).pack(side='left', padx=6)
+        ttk.Button(buttons, text='取消', command=lambda: answer(False)).pack(side='left', padx=6)
+        window.protocol('WM_DELETE_WINDOW', lambda: answer(False))
+
+        def tick():
+            seconds = math.ceil(deadline - time.monotonic())
+            if request.ready.is_set():
+                window.destroy()
+                return
+            if seconds <= 0:
+                # The coordinator reports expiration and resumes scheduling.
+                window.destroy()
+                return
+            status.configure(text=f'剩余 {seconds} 秒，完成后恢复自动调度。')
+            window.after(200, tick)
+
+        tick()
+
+    def return_from_manual_page(self, device, page):
+        if page in ('好友花园', '好友列表', '作物栏'):
+            runner = FarmRunner(device, ROOT / 'assets/farm', DATA, '手动识别', 1,
+                                ROOT / 'assets/farm/yellow.png', device.manual_window, self.log)
+            if page == '作物栏':
+                runner.prepare_garden()
+            else:
+                from friend_harvest import FriendHarvester
+                FriendHarvester(runner).ensure_home()
+        elif page == '花园订单':
+            orders = self.make_garden_orders(device)
+            orders.close_panel(orders.vision.frame(device.screenshot('manual_order_close')))
+        elif page in ('星空寻友', '抖音评论或消息'):
+            self.log('页面定位完成，请在下次自动检查前回到自己的花园。')
+
+    @contextmanager
+    def save_garden_selection(self, source=None):
+        control = self.garden_control
+        if control is not None:
+            with control.lock:
+                active = control.manual_phone_device
+                if active is not None:
+                    if source is not None and (active.device, active.screen_size) != source:
+                        raise FarmStopped('当前连接设备或画面尺寸已变化，请重新获取截图。')
+                    yield
+                    if source is not None:
+                        control.position_refresh_requested.set()
+                        control.wake.set()
+                    return
+        with FarmRunLock(DATA):
+            yield
+
     def capture_farm_crop(self):
         crop = self.farm_crop.get()
         if crop not in CHOICES:
@@ -1411,11 +2094,12 @@ class App:
         if not name:
             messagebox.showinfo('请填写作物名称', '先填写自定义作物名称，再采集图标。'); return
         enable_model = self.farm_local_seedbar_model.get()
+        model_diagnostics = self.farm_local_model_diagnostics.get()
         def work(device):
-            device.connect()
             assets = ROOT / 'assets' / 'farm'
-            runner = FarmRunner(device, assets, DATA, name, 1, assets / 'yellow.png', self.stop, self.log,
-                                local_seedbar_model=enable_model)
+            runner = FarmRunner(device, assets, DATA, name, 1, assets / 'yellow.png',
+                                device.manual_window or self.stop, self.log,
+                                local_seedbar_model=enable_model, local_model_diagnostics=model_diagnostics)
             image = runner.screenshot()
             bar = runner.vision.seedbar_box(image)
             if bar is None:
@@ -1426,15 +2110,16 @@ class App:
             if bar is None:
                 raise FarmStopped(f'作物栏（{image.width}×{image.height}）：未确认定位。请在手机点击空地打开作物栏，关闭遮挡后重新采集。')
             path = seed_template_path(runner.vision.seedbar_positions, name)
-            self.events.put(('crop_picker', (image, crop, bar, path)))
-        self.launch(work)
+            self.events.put(('crop_picker', (image, crop, bar, path, (device.device, image.size))))
+        self.launch_garden_tool('采集种植作物图标', work,
+                                prepare='在手机打开自己的花园，点击空地打开作物栏，让作物图标完整显示。',
+                                seconds=85 if enable_model else 12, return_from='作物栏')
 
     def check_friend_crop_sample(self):
-        from friend_harvest import friend_crop_sample_path
         crop = self.farm_friend_crop.get()
         if crop == ALL_FRIEND_CROPS:
             return True
-        if crop in FRIEND_CROP_CHOICES and friend_crop_sample_path(DATA, crop).is_file():
+        if friend_crop_sample_path(DATA, crop).is_file():
             return True
         messagebox.showinfo('请录入成熟作物样本', '在手机打开好友花园，找到带小剪刀的指定成熟作物，然后点击「录入成熟作物样本」。')
         return False
@@ -1460,27 +2145,559 @@ class App:
         ttk.Label(window, text='快速模式缩小电脑上的剪刀搜索区域。定位不稳或疑似切边时会扩大范围复查。',
                   wraplength=630).pack(padx=12, pady=(0, 10))
 
+    def configure_high_friend_cooldown(self):
+        from high_friend_visits import configured_cooldown_minutes, set_cooldown_minutes, estimated_cycle_seconds
+        crop = self.farm_friend_crop.get()
+        if crop == ALL_FRIEND_CROPS:
+            messagebox.showinfo('高阶好友', '请先选择要设置的具体采集作物。', parent=self.root)
+            return
+        current = configured_cooldown_minutes(DATA, crop)
+        fallback = estimated_cycle_seconds(crop)
+        default = f'系统预设 {fallback / 60:g} 分钟' if fallback is not None else '没有同名预设，不自动跳过'
+        value = simpledialog.askstring(
+            '设置采后复访间隔',
+            f'「{crop}」\n采满 24 次、游戏回执确认且没有剩余剪刀后，才按此间隔跳过该好友。\n'
+            f'输入 240 表示 4 小时；输入 0 关闭。留空使用{default}。\n'
+            '这只是估算，不会读取好友的实际成熟倒计时。',
+            initialvalue='' if current is None else str(current), parent=self.root)
+        if value is None:
+            return
+        try:
+            minutes = int(value.strip()) if value.strip() else None
+            if minutes is not None and not 0 <= minutes <= 10080:
+                raise ValueError
+            saved = set_cooldown_minutes(DATA, crop, minutes)
+        except ValueError:
+            messagebox.showerror('间隔无效', '请输入 0～10080 的整数分钟，或留空恢复默认。', parent=self.root)
+            return
+        if not saved:
+            messagebox.showerror('保存失败', '未能保存高阶好友复访间隔。', parent=self.root)
+            return
+        rule = default if minutes is None else '已关闭' if minutes == 0 else f'{minutes} 分钟'
+        self.log(f'高阶好友：「{crop}」采后估算间隔：{rule}。')
+
+    def high_friend_status_phone(self):
+        """Use an active or previously validated phone; never query HDC from the list."""
+        from types import SimpleNamespace
+
+        control = self.garden_control
+        active = None
+        if control is not None:
+            with control.lock:
+                active = control.manual_phone_device
+                fingerprint = getattr(active, 'verified_fingerprint', None)
+                if isinstance(fingerprint, str) and re.fullmatch(r'[a-fA-F0-9]{64}', fingerprint):
+                    return fingerprint, '当前任务手机'
+        cached = self._manual_profile_connection
+        if cached is not None:
+            selected = SimpleNamespace(hdc=self.hdc.get().strip(), address=self.tcp_address.get().strip())
+            key, target, fingerprint, _ = cached
+            if key == self.manual_profile_connection_key(selected) and (
+                    active is None or getattr(active, 'device', None) == target):
+                return fingerprint, '最近已验证手机'
+        return None, ''
+
+    def show_high_friends(self):
+        from high_friend_status import friend_availability, growth_sample_ready
+        from high_friend_visits import growth_priority_minutes, set_growth_priority_minutes
+        window = self.dialog_window('高阶好友名单', transient=True)
+        store = HighFriendList(DATA)
+        policy = ttk.Frame(window)
+        policy.pack(fill='x', padx=12, pady=(8, 0))
+        policy_crop = None
+        priority_enabled = tk.BooleanVar(master=window, value=False)
+        priority_minutes = tk.StringVar(master=window, value='15')
+        policy_title = tk.StringVar(master=window)
+        ttk.Label(policy, textvariable=policy_title).pack(anchor='w')
+        controls = ttk.Frame(policy); controls.pack(fill='x')
+        def save_priority():
+            crop = self.farm_friend_crop.get()
+            if crop != policy_crop or not crop or crop == ALL_FRIEND_CROPS:
+                messagebox.showinfo('成长期优先', '请先选择具体的待采集成熟作物。', parent=window)
+                refresh(); return
+            try:
+                minutes = int(priority_minutes.get()) if priority_enabled.get() else 0
+                if priority_enabled.get() and not 1 <= minutes <= 10080:
+                    raise ValueError
+            except ValueError:
+                messagebox.showerror('未保存', '复访间隔请输入 1～10080 的整数分钟。', parent=window)
+                return
+            if not set_growth_priority_minutes(DATA, crop, minutes):
+                messagebox.showerror('未保存', '无法保存成长期优先设置，请检查本机配置文件。', parent=window)
+                return
+            self.log(f'高阶好友：「{crop}」成长期优先：' +
+                     (f'观察后 {minutes} 分钟再搜索（策略估算，不是游戏倒计时）。' if minutes else '已关闭。'))
+            refresh()
+        priority_check = ttk.Checkbutton(controls, text='优先搜索待采集的成长期', variable=priority_enabled)
+        priority_check.pack(side='left')
+        ttk.Label(controls, text='观察后复访间隔（分钟）').pack(side='left', padx=(10, 3))
+        priority_entry = ttk.Entry(controls, textvariable=priority_minutes, width=7)
+        priority_entry.pack(side='left')
+        priority_save = ttk.Button(controls, text='保存优先策略', command=save_priority)
+        priority_save.pack(side='left', padx=6)
+        ttk.Button(controls, text='绑定成长期样本', command=self.capture_friend_growth).pack(side='left')
+        ttk.Button(controls, text='查看已绑定样本',
+                   command=lambda: self.show_saved_previews(self.farm_friend_crop.get())).pack(side='left', padx=4)
+        ttk.Label(policy, text='设置绑定当前成熟作物；需录入对应成长期样本。间隔是复访策略，不是成熟剩余时间；未到时间不进入本轮搜索。',
+                  wraplength=1000).pack(anchor='w', pady=(3, 0))
+        status = tk.StringVar(master=window)
+        ttk.Label(window, textvariable=status, wraplength=1000, justify='left').pack(anchor='w', padx=12, pady=8)
+        ttk.Label(window, text='以下是最近一次观察，不是实时状态；成熟样本匹配也不代表有剪刀或可采集。时间为电脑本地时间。').pack(anchor='w', padx=12)
+        listing = ttk.Frame(window)
+        listing.pack(fill='both', expand=True, padx=12, pady=(5, 0))
+        rows = ttk.Treeview(listing, columns=('account','name','state','available','match','stage','scissors','observed','reason'),
+                            show='headings', height=13, selectmode='browse')
+        for col, title, width in (('account','星空专属 ID',115), ('name','名称',130),
+                                  ('state','搜索安排',95), ('available','最早可搜索时间',160),
+                                  ('match','与目标作物关系',120), ('stage','最近样本阶段',120),
+                                  ('scissors','最近可见剪刀',95), ('observed','最近观察时间',160),
+                                  ('reason','等待 / 结果说明',180)):
+            rows.heading(col, text=title)
+            rows.column(col, width=width, minwidth=85, stretch=col in ('name','available'), anchor='w')
+        scroll = ttk.Scrollbar(listing, orient='vertical', command=rows.yview)
+        rows.configure(yscrollcommand=scroll.set)
+        rows.pack(side='left', fill='both', expand=True)
+        scroll.pack(side='right', fill='y')
+        horizontal = ttk.Scrollbar(window, orient='horizontal', command=rows.xview)
+        rows.configure(xscrollcommand=horizontal.set)
+        horizontal.pack(fill='x', padx=12)
+        names = {}
+        rendered = None
+        timer = None
+
+        def refresh(*, quiet=False):
+            nonlocal rendered, policy_crop
+            try:
+                entries = store.entries()
+                fingerprint, source = self.high_friend_status_phone()
+                crop = self.farm_friend_crop.get()
+                snapshot = friend_availability(DATA, entries, fingerprint, crop)
+            except (OSError, ValueError) as exc:
+                status.set('名单状态暂不可读，请刷新重试。')
+                if not quiet:
+                    messagebox.showerror('读取名单失败', str(exc), parent=window)
+                return
+            if crop != policy_crop:
+                policy_crop = crop
+                configured = growth_priority_minutes(DATA, crop) if crop and crop != ALL_FRIEND_CROPS else 0
+                priority_enabled.set(configured > 0)
+                priority_minutes.set(str(configured or 15))
+                policy_title.set(f'优先策略绑定：{crop}' if crop and crop != ALL_FRIEND_CROPS else '优先策略：请先选择具体待采集成熟作物')
+                for widget in (priority_check, priority_entry, priority_save):
+                    widget.configure(state='normal' if crop and crop != ALL_FRIEND_CROPS else 'disabled')
+            labels = {'ready':'可搜索', 'priority':'优先搜索', 'waiting':'等待中', 'pending':'待核验',
+                      'unverified':'未验证手机', 'select_crop':'未选具体作物'}
+            def local_time(ts):
+                return datetime.fromtimestamp(ts).strftime('%m-%d %H:%M:%S')
+            ready = [row for row in snapshot if row.status in ('ready', 'priority')]
+            prioritized = sum(row.status == 'priority' for row in snapshot)
+            waiting = [row for row in snapshot if row.status == 'waiting']
+            pending = sum(row.status == 'pending' for row in snapshot)
+            if not fingerprint:
+                status.set('请先使用「检查连接」确认当前手机。名单可编辑，但不显示其他设备的复访状态。')
+            elif crop == ALL_FRIEND_CROPS or not crop:
+                status.set(f'{source} · 请先在「好友采集」选具体作物。今日待核验 {pending} 位。')
+            else:
+                summary = f'{source} · {crop}：可搜索 {len(ready)} 位（优先 {prioritized}），等待 {len(waiting)} 位，今日待核验 {pending} 位。'
+                if growth_priority_minutes(DATA, crop) and not growth_sample_ready(DATA, crop):
+                    summary += ' 成长期样本未录入或失效，优先和延后暂不生效。'
+                if waiting:
+                    first = waiting[0]
+                    summary += f' 最早结束等待：{first.name or first.account}，{local_time(first.available_at)}。'
+                status.set(summary)
+            names.clear()
+            names.update(entries)
+            if snapshot == rendered:
+                return
+            rendered = snapshot
+            selected = rows.selection()
+            offset = rows.yview()[0]
+            children = rows.get_children()
+            if children:
+                rows.delete(*children)
+            for row in snapshot:
+                when = ('现在' if row.status in ('ready', 'priority') else
+                        local_time(row.available_at) if row.available_at is not None else '—')
+                relation = {'target':'目标作物', 'other':'非目标作物', 'unknown':'未确认'}[row.crop_match]
+                if row.crop_match == 'other' and row.observed_crop:
+                    relation += f'：{row.observed_crop}'
+                stage = {'growing':'成长期样本', 'seedling':'幼苗样本', 'mature':'成熟样本', 'unknown':'未确认'}[row.growth_stage]
+                scissors = '未确认' if row.visible_scissors is None else f'{row.visible_scissors} 把'
+                reason = ('待核验，不补点' if row.status == 'pending' else
+                          '成长期复访间隔（估算）' if row.delay_source == 'growth_observation' else
+                          '采后间隔（估算）' if row.delay_source == 'estimated_cycle' else
+                          '成长期复访已到期' if row.status == 'priority' else
+                          '本次已采集' if row.outcome == 'collected' else '')
+                rows.insert('', 'end', iid=row.account,
+                            values=(row.account, row.name, labels[row.status], when,
+                                    relation, stage, scissors,
+                                    local_time(row.observed_at) if row.observed_at else '—', reason))
+            if selected and rows.exists(selected[0]):
+                rows.selection_set(selected[0])
+                rows.focus(selected[0])
+            if snapshot:
+                rows.yview_moveto(offset)
+
+        def auto_refresh():
+            nonlocal timer
+            refresh(quiet=True)
+            timer = window.after(15000, auto_refresh)
+
+        def close():
+            window.destroy()
+
+        def cancel_refresh(event):
+            if event.widget is window and timer is not None:
+                window.after_cancel(timer)
+
+        window.protocol('WM_DELETE_WINDOW', close)
+        window.bind('<Destroy>', cancel_refresh, add='+')
+
+        def edit(update=False):
+            if update and not rows.selection():
+                return
+            if update:
+                account = rows.selection()[0]
+                old = names[account]
+            else:
+                account = simpledialog.askstring('添加好友', '完整的 10 位星空专属 ID：', parent=window)
+                if account is None:
+                    return
+                account, old = account.strip(), ''
+            name = simpledialog.askstring('好友名称', '名称（可留空）：', initialvalue=old, parent=window)
+            if name is None:
+                return
+            try:
+                store.upsert(account, name, preserve_name=not update)
+            except (ValueError, OSError) as exc:
+                messagebox.showerror('未保存', str(exc), parent=window); return
+            refresh()
+        def remove():
+            if not rows.selection():
+                return
+            account = rows.selection()[0]
+            if not messagebox.askyesno('移除好友', '从本机名单移除所选 ID？不会删除游戏好友。', parent=window):
+                return
+            try:
+                store.remove(account)
+            except (ValueError, OSError) as exc:
+                messagebox.showerror('未移除', str(exc), parent=window); return
+            refresh()
+        bar = ttk.Frame(window); bar.pack(pady=8)
+        for label, cb in [('添加', edit), ('修改名称', lambda: edit(True)), ('移除', remove), ('刷新', refresh)]:
+            ttk.Button(bar, text=label, command=cb).pack(side='left', padx=2)
+        def clear_samples():
+            if messagebox.askyesno('清除星球样式', '移除本机所有已框选的星球样式？不会删除任何好友 ID。',
+                                   parent=window):
+                try:
+                    store.clear_planet_samples()
+                except OSError as exc:
+                    messagebox.showerror('清除未完成', str(exc), parent=window); return
+                self.log('已清除本机星球样式，重新框选后才能自动记录。')
+        planet_actions = ttk.Frame(window)
+        planet_actions.pack(pady=(0, 6))
+        ttk.Button(planet_actions, text='查看已录入的星球样式',
+                   command=lambda: self.show_saved_previews('星球')).pack(side='left', padx=3)
+        ttk.Button(planet_actions, text='清除已录入的星球样式', command=clear_samples).pack(side='left', padx=3)
+        refresh()
+        timer = window.after(15000, auto_refresh)
+
+    @staticmethod
+    def manual_profile_connection_key(device):
+        address = getattr(device, 'address', None)
+        hdc = getattr(device, 'hdc', None)
+        if not isinstance(hdc, (str, os.PathLike)) or (address != '' and not valid_tcp_address(address)):
+            return None
+        return (os.path.normcase(os.path.abspath(hdc)), address,
+                os.environ.get('OHOS_HDC_SERVER_PORT') or '')
+
+    def capture_current_friend_profile(self):
+        from friend_profile_regions import read_manual_profile
+        from diagnostics import save_diagnostic
+
+        def capture_pair(device, frames, timing, expected=None, size=None):
+            frames.clear()
+            target = device.device
+            fingerprint = device.device_fingerprint()
+            if not isinstance(fingerprint, str) or not re.fullmatch(r'[0-9a-fA-F]{64}', fingerprint):
+                raise FarmStopped('未取得可验证的手机身份，请检查连接后重试。')
+            if expected is not None and fingerprint != expected:
+                raise FarmStopped('同一 TCP 地址的手机身份已变化，未录入资料。请先检查连接。')
+            start = time.perf_counter()
+            first = device.screenshot('manual_profile_first', timeout_for=lambda _: 15)
+            frames.append(first)
+            timing.append(('第一张图',time.perf_counter()-start))
+            if size is not None and first.size != size:
+                raise RuntimeError('手机截图尺寸已变化。')
+            if device.device != target:
+                raise FarmStopped('连接的手机已变化，未录入资料。')
+            start = time.perf_counter()
+            fresh = device.screenshot('manual_profile_fresh', timeout_for=lambda _: 15)
+            if fresh is not first:
+                frames.append(fresh)
+            timing.append(('第二张图',time.perf_counter()-start))
+            if first is fresh:
+                raise FarmStopped('未能在两张截图确认同一个完整 ID；请保持好友资料页打开，必要时先框选资料识别区域。')
+            if first.size != fresh.size or device.device != target or device.device_fingerprint() != fingerprint:
+                raise FarmStopped('手机或截图尺寸已变化，未录入资料。')
+            return target, fingerprint, first, fresh
+
+        def read_current(device, frames, timing):
+            def connect():
+                start = time.perf_counter()
+                try:
+                    device.connect(verify_screenshot=False)
+                finally:
+                    timing.append(('连接检查',time.perf_counter()-start))
+            def pair(*args):
+                return capture_pair(device,frames,timing,*args)
+
+            key = App.manual_profile_connection_key(device)
+            cached = getattr(self, '_manual_profile_connection', None)
+            newly_connected = False
+            if device.device is not None:
+                target, fingerprint, first, fresh = pair()
+            elif key is not None and cached is not None and cached[0] == key:
+                _, device.device, expected, device.screen_size = cached
+                try:
+                    if not key[1]:
+                        start = time.perf_counter()
+                        try:
+                            listed = device.command('list','targets',timeout=4)
+                        finally:
+                            timing.append(('自动发现核对',time.perf_counter()-start))
+                        targets = [line.strip() for line in listed.splitlines()
+                                   if line.strip() and '[Empty]' not in line]
+                        if targets != [device.device]:
+                            raise RuntimeError('自动发现的目标列表已变化。')
+                    target, fingerprint, first, fresh = pair(expected,device.screen_size)
+                except (OSError, RuntimeError, subprocess.SubprocessError):
+                    self._manual_profile_connection = None
+                    self.log('手动录入：连接复用未通过，重新检查连接并重新取两张资料图。')
+                    connect()
+                    newly_connected = True
+                    target, fingerprint, first, fresh = pair(expected)
+                else:
+                    route = 'TCP 连接' if key[1] else '自动发现设备'
+                    self.log(f'手动录入：复用已验证的{route}，首张资料图兼作验证。')
+            else:
+                connect()
+                newly_connected = True
+                target, fingerprint, first, fresh = pair()
+            if newly_connected and device.address and device.on_connected:
+                device.on_connected(device.address)
+            if key is not None and (not key[1] or target == key[1]):
+                self._manual_profile_connection = (key, target, fingerprint, first.size)
+            start = time.perf_counter()
+            try:
+                result = read_manual_profile(first, fresh, device.recognize_private,
+                                             data=DATA, fingerprint=fingerprint)
+            finally:
+                timing.append(('资料识别',time.perf_counter()-start))
+            if not isinstance(result.account, str) or not re.fullmatch(r'[0-9]{10}', result.account):
+                raise FarmStopped('未能在两张截图确认同一个完整 ID；请保持好友资料页打开，必要时先框选资料识别区域。')
+            if device.device != target or device.device_fingerprint() != fingerprint:
+                self._manual_profile_connection = None
+                raise FarmStopped('连接的手机已变化，未录入资料。')
+            store = HighFriendList(DATA)
+            previous = dict(store.entries()).get(result.account)
+            changed = store.upsert(result.account, result.name, preserve_name=True, keep_existing_name=True)
+            if previous is None:
+                status = '已新增到高阶好友名单。' + ('名称未确认，已留空。' if not result.name else '')
+            elif changed:
+                status = '名单已有该 ID，已补充名称，未重复添加。'
+            else:
+                status = '名单已有该 ID，保留原名称，未重复添加。'
+            self.log('手动录入好友资料：' + status + '可在「管理高阶好友名单」查看。')
+
+        def work(device):
+            frames, timing = [], []
+            try:
+                read_current(device,frames,timing)
+            except Exception:
+                if not frames:
+                    self.log('手动录入失败：还没取得资料截图，无图可保存。')
+                for i,image in enumerate(frames,1):
+                    try:
+                        path = save_diagnostic(image,DATA,f'manual_profile_frame_{i}').resolve()
+                        self.log(f'手动录入诊断图（第 {i} 张）：{path}')
+                    except (OSError,ValueError) as exc:
+                        self.log(f'手动录入诊断图保存失败：{exc}')
+                raise
+            finally:
+                if timing:
+                    self.log('手动录入耗时｜' + '，'.join(f'{stage} {seconds:.2f} 秒' for stage,seconds in timing))
+        prepare = ('请确认手机当前仍是要录入的好友个人资料页，完整显示星空专属 ID。'
+                   '本次只读取资料，不点击或退出页面。') if self.garden_control is not None else None
+        return self.launch_garden_tool('录入当前好友资料', work, seconds=45, prepare=prepare,
+                                       connect_standalone=False)
+
+    def capture_profile_regions(self):
+        from friend_profile_ocr import profile_page
+        def work(device):
+            fingerprint = device.device_fingerprint()
+            if not isinstance(fingerprint, str) or not re.fullmatch(r'[0-9a-fA-F]{64}', fingerprint):
+                raise FarmStopped('未取得可验证的手机身份，请检查连接后重试。')
+            image = device.screenshot('profile_regions_preview', timeout_for=lambda _: 15)
+            if device.device_fingerprint() != fingerprint:
+                raise FarmStopped('连接的手机已变化，请重新框选。')
+            if profile_page(image, device.recognize_private) is None:
+                raise FarmStopped('未确认个人资料页。请先在手机打开好友的个人资料，让标题和星空专属 ID 完整显示。')
+            self.events.put(('profile_regions_picker', (image, fingerprint, device.device)))
+        return self.launch_garden_tool('框选资料识别区域', work, seconds=25,
+            prepare='在手机手动打开好友个人资料，显示完整的星空专属 ID。本操作只截图，不采集、不自动退出资料页。框选期间若自动任务会切换页面，请先暂停种植和好友采集。')
+
+    def save_profile_regions(self, image, fingerprint, target, id_box, name_box, window=None, *, clear=False):
+        from friend_profile_ocr import profile_page
+        from friend_profile_regions import ProfileRegions
+        def work(device):
+            if not isinstance(fingerprint, str) or not re.fullmatch(r'[0-9a-fA-F]{64}', fingerprint):
+                raise FarmStopped('校准来源缺少可验证的手机身份，请重新框选。')
+            if device.device != target or device.device_fingerprint() != fingerprint:
+                raise FarmStopped('连接的手机已变化，请重新获取资料页截图。')
+            fresh = device.screenshot('profile_regions_confirm', timeout_for=lambda _: 15)
+            if fresh.size != image.size or device.device_fingerprint() != fingerprint:
+                raise FarmStopped('手机或截图尺寸已变化，请重新框选。')
+            store = ProfileRegions(DATA)
+            if clear:
+                store.clear(fingerprint, image.size)
+            else:
+                if profile_page(fresh, device.recognize_private) is None:
+                    raise FarmStopped('当前不再是已确认的个人资料页，请重新打开后保存。')
+                store.save(fingerprint, image, device.recognize_private, id_box, name_box)
+            self.events.put(('profile_regions_saved', (window, clear)))
+        return self.launch_garden_tool('清除资料识别区域' if clear else '保存资料识别区域', work, seconds=25)
+
+    def show_profile_regions_picker(self, image, fingerprint, target):
+        window = self.dialog_window('框选资料识别区域', transient=True)
+        ttk.Label(window, text='先框完整的 10 位 ID 数字，不含标签和复制按钮；用户名可选。\n保存时请保持手机资料页打开；自动任务会切页时先暂停种植和采集。\n只保存本机、当前手机的区域配置，不保存这张截图。',
+                  wraplength=560).pack(padx=10, pady=5)
+        mode = tk.StringVar(master=window, value='id')
+        bar = ttk.Frame(window); bar.pack(fill='x', padx=10)
+        ttk.Radiobutton(bar, text='ID 数字（必选）', variable=mode, value='id').pack(side='left')
+        ttk.Radiobutton(bar, text='用户名（可选）', variable=mode, value='name').pack(side='left')
+        preview = image.copy()
+        preview.thumbnail((600, max(260, window.winfo_screenheight()-260)), Image.Resampling.LANCZOS)
+        photo = ImageTk.PhotoImage(preview, master=window)
+        canvas = tk.Canvas(window, width=preview.width, height=preview.height, cursor='crosshair', highlightthickness=0)
+        canvas.pack(padx=10); canvas.image = photo
+        canvas.create_image(0, 0, image=photo, anchor='nw')
+        boxes, drag = {}, []
+        status = tk.StringVar(master=window, value='请拖动框选 ID 的全部数字。')
+        ttk.Label(window, textvariable=status).pack(padx=10, pady=4)
+        def draw():
+            canvas.delete('regions')
+            for key, box in boxes.items():
+                coords = tuple(v*(preview.width/image.width if i%2 == 0 else preview.height/image.height)
+                               for i,v in enumerate(box))
+                canvas.create_rectangle(*coords, outline='#49e6a1' if key == 'id' else '#ffce65', width=2, tags='regions')
+            status.set('ID 已框选；可选框用户名，或直接保存。' if 'id' in boxes else '请拖动框选 ID 的全部数字。')
+            save.configure(state='normal' if 'id' in boxes else 'disabled')
+        def point(e):
+            return max(0,min(preview.width,e.x)), max(0,min(preview.height,e.y))
+        def begin(e):
+            drag[:] = [mode.get(), point(e)]
+        def move(e):
+            if not drag: return
+            key,(x,y) = drag; a,b = point(e)
+            box = (round(min(x,a)*image.width/preview.width), round(min(y,b)*image.height/preview.height),
+                   round(max(x,a)*image.width/preview.width), round(max(y,b)*image.height/preview.height))
+            if box[2]-box[0] >= 8 and box[3]-box[1] >= 8:
+                boxes[key] = box
+            else:
+                boxes.pop(key, None)
+            draw()
+        def release(e):
+            move(e); drag.clear()
+        def clear_name():
+            boxes.pop('name',None); draw()
+        def persist():
+            if 'id' in boxes:
+                self.save_profile_regions(image, fingerprint, target, boxes['id'], boxes.get('name'), window)
+        def remove():
+            if messagebox.askyesno('清除资料区域', '清除这台手机当前尺寸的资料区域？之后恢复自动识别，好友名单不变。', parent=window):
+                self.save_profile_regions(image, fingerprint, target, None, None, window, clear=True)
+        canvas.bind('<ButtonPress-1>', begin); canvas.bind('<B1-Motion>', move); canvas.bind('<ButtonRelease-1>', release)
+        buttons = ttk.Frame(window); buttons.pack(pady=6)
+        save = ttk.Button(buttons, text='保存区域', command=persist, state='disabled'); save.pack(side='left', padx=3)
+        ttk.Button(buttons, text='不识别用户名', command=clear_name).pack(side='left', padx=3)
+        ttk.Button(buttons, text='清除此设备校准', command=remove).pack(side='left', padx=3)
+        ttk.Button(buttons, text='取消', command=window.destroy).pack(side='left', padx=3)
+
+    def capture_high_planet(self):
+        from types import SimpleNamespace
+        from friend_harvest import FriendHarvester
+        def work(device):
+            image = device.screenshot('planet_preview', timeout_for=lambda _: 15)
+            helper = FriendHarvester(SimpleNamespace(device=device, data=DATA, log=self.log,
+                                                   vision=SimpleNamespace(assets=ROOT / 'assets' / 'farm')))
+            frame = helper.image_frame(image)
+            helper.require_return_home(frame)
+            if helper.match(frame, 'large_scissors')[0] >= .80:
+                raise FarmStopped('请关闭好友花园中的弹层再框选。')
+            self.events.put(('high_planet_picker', (image, (device.device, image.size))))
+        self.launch_garden_tool('框选星球样式', work, return_from='好友花园',
+                                prepare='请打开目标好友的花园，关闭资料卡和其他弹层，让星球完整显示。')
+
+    def show_high_planet_picker(self, image, source):
+        from friend_harvest import SIZE
+        window = self.dialog_window('框选星球样式', transient=True)
+        ttk.Label(window, text='拖动框紧贴星球本体，不包含昵称、头像或按钮。').pack(padx=10, pady=5)
+        norm = image.resize(SIZE, Image.Resampling.LANCZOS)
+        preview = norm.copy()
+        preview.thumbnail((600, max(300, window.winfo_screenheight()-190)), Image.Resampling.LANCZOS)
+        photo = ImageTk.PhotoImage(preview, master=window)
+        canvas = tk.Canvas(window, width=preview.width, height=preview.height, cursor='crosshair', highlightthickness=0)
+        canvas.pack(); canvas.image = photo
+        canvas.create_image(0, 0, image=photo, anchor='nw')
+        points = []
+        def xy(e):
+            return min(preview.width, max(0, e.x)), min(preview.height, max(0, e.y))
+        def begin(e):
+            points[:] = [xy(e), xy(e)]
+            canvas.delete('selection')
+        def drag(e):
+            if not points: return
+            points[1] = xy(e)
+            canvas.delete('selection')
+            canvas.create_rectangle(*points[0], *points[1], outline='lime', width=2, tags='selection')
+        def save():
+            if len(points) != 2: return
+            (x1, y1), (x2, y2) = points
+            box = (round(min(x1,x2)*norm.width/preview.width), round(min(y1,y2)*norm.height/preview.height),
+                   round(max(x1,x2)*norm.width/preview.width), round(max(y1,y2)*norm.height/preview.height))
+            try:
+                with self.save_garden_selection(source):
+                    HighFriendList(DATA).add_planet_sample(norm.crop(box))
+            except (OSError, RuntimeError, ValueError, FarmStopped) as exc:
+                messagebox.showerror('未保存样式', str(exc), parent=window); return
+            self.log('已保存高阶好友星球样式。')
+            window.destroy()
+        canvas.bind('<ButtonPress-1>', begin); canvas.bind('<B1-Motion>', drag); canvas.bind('<ButtonRelease-1>', drag)
+        ttk.Button(window, text='确认并保存框选样式', command=save).pack(pady=6)
+
     def capture_friend_region(self):
         from types import SimpleNamespace
         from friend_harvest import FriendHarvester, friend_fallback_region
 
         def work(device):
-            with FarmRunLock(DATA):
-                device.connect()
-                image = device.screenshot('friend_region_preview')
-                helper = FriendHarvester(SimpleNamespace(device=device, vision=SimpleNamespace(assets=ROOT / 'assets' / 'farm')))
-                frame = helper.image_frame(image)
-                score, home = helper.match(frame, 'return_home')
-                if score < .84 or helper.match(frame, 'large_scissors')[0] >= .80:
-                    raise FarmStopped('请打开好友花园并关闭弹层，再框选识别范围。')
-                positions = helper.region_positions()
-                initial, _ = helper.region_selection(frame)
-                default, _ = helper.region_selection(frame, default=True)
-                markers = helper.scan_markers(frame, friend_fallback_region(initial))
-                self.events.put(('friend_region_picker', (image, helper, frame, home, positions, initial, default, markers)))
-        self.launch(work)
+            image = device.screenshot('friend_region_preview')
+            helper = FriendHarvester(SimpleNamespace(device=device, data=DATA, log=self.log,
+                                                   vision=SimpleNamespace(assets=ROOT / 'assets' / 'farm')))
+            frame = helper.image_frame(image)
+            _, home = helper.require_return_home(frame)
+            if helper.match(frame, 'large_scissors')[0] >= .80:
+                raise FarmStopped('请打开好友花园并关闭弹层，再框选识别范围。')
+            positions = helper.region_positions()
+            initial, _ = helper.region_selection(frame)
+            default, _ = helper.region_selection(frame, default=True)
+            markers = helper.scan_markers(frame, friend_fallback_region(initial))
+            self.events.put(('friend_region_picker', (image, helper, frame, home, positions, initial, default, markers,
+                                                      (device.device, image.size))))
+        self.launch_garden_tool('框选识别范围', work, return_from='好友花园',
+                                prepare='在手机打开好友花园，关闭弹层，让花圃和「回家」按钮完整显示。')
 
-    def show_friend_region_picker(self, image, helper, frame, home, positions, initial, default, markers):
+    def show_friend_region_picker(self, image, helper, frame, home, positions, initial, default, markers, source=None):
         from friend_harvest import SIZE, valid_friend_region
 
         window = self.dialog_window('框选好友花园识别范围')
@@ -1568,12 +2785,13 @@ class App:
 
         def save_selection():
             try:
-                with FarmRunLock(DATA):
+                with self.save_garden_selection(source):
+                    positions.reload()
                     if restored:
                         positions.save(replace=True)
                     else:
                         helper.save_region(positions, frame, box, home)
-            except (OSError, RuntimeError, ValueError) as exc:
+            except (OSError, RuntimeError, ValueError, FarmStopped) as exc:
                 messagebox.showerror('识别范围未保存', str(exc), parent=window)
                 return
             detail = '已恢复默认范围' if restored else f'已保存框选范围 {box}'
@@ -1589,79 +2807,452 @@ class App:
         canvas.bind('<ButtonRelease-1>', release)
         render()
 
-    def capture_friend_crop(self):
+    def add_friend_crop(self):
+        name = simpledialog.askstring('新增采集作物', '输入新品种名称。随后在好友花园截图中选一株带小剪刀的成熟作物。',
+                                      parent=self.root)
+        if name is None:
+            return
+        try:
+            crop = named_friend_crop(name.strip())
+            if any(existing.casefold() == crop.casefold() for existing in self.friend_crop_choices()):
+                raise ValueError('该品种已在列表中。选中该品种即可重新录入样本。')
+        except ValueError as exc:
+            messagebox.showerror('无法新增采集作物', str(exc))
+            return
+        self.capture_friend_crop(crop, new=True)
+
+    def capture_friend_probe(self):
+        if self.farm_friend_crop.get() == ALL_FRIEND_CROPS:
+            messagebox.showinfo('请选择作物', '请选定需要预筛的采集品种。')
+        elif self.check_friend_crop_sample():
+            self.capture_friend_crop(probe=True)
+
+    def capture_friend_growth(self):
         from types import SimpleNamespace
-        from friend_harvest import FriendHarvester
+        from friend_harvest import FriendHarvester, WIDE_SCISSORS_REGION
         crop = self.farm_friend_crop.get()
-        if crop not in FRIEND_CROP_CHOICES or crop == ALL_FRIEND_CROPS:
-            messagebox.showinfo('请选择作物', '请先在采集作物中选择一个品种或「自定义采集作物」。')
+        if crop == ALL_FRIEND_CROPS or not friend_crop_sample_path(DATA, crop).is_file():
+            messagebox.showinfo('录入成长期样本', '请先选择作物并录入它的成熟样本。成长期样本会绑定在该作物下。')
             return
 
         def work(device):
-            with FarmRunLock(DATA):
-                device.connect()
-                helper = FriendHarvester(SimpleNamespace(device=device, vision=SimpleNamespace(assets=ROOT / 'assets' / 'farm')))
-                image = device.screenshot('friend_crop_sample')
-                frame = helper.image_frame(image)
-                if helper.match(frame, 'return_home')[0] < .84 or helper.match(frame, 'large_scissors')[0] >= .80:
-                    raise FarmStopped('请先打开好友花园并关闭剪刀等弹层，再录入成熟作物。')
-                markers = helper.markers(frame)
-                samples = [sample for marker in markers
-                           if (sample := helper.crop_patch(frame, marker, markers)) is not None]
-                if not samples:
-                    raise FarmStopped('没有找到未遮挡的可采作物。请换一个有目标作物和小剪刀的好友花园。')
-                self.events.put(('friend_crop_picker', (image, crop, samples)))
-        self.launch(work)
+            helper = FriendHarvester(SimpleNamespace(device=device, data=DATA, log=self.log,
+                                     vision=SimpleNamespace(assets=ROOT / 'assets' / 'farm')))
+            image = device.screenshot('friend_growth_sample')
+            frame = helper.image_frame(image)
+            helper.require_return_home(frame)
+            if helper.match(frame, 'large_scissors')[0] >= .80:
+                raise FarmStopped('请先关闭好友花园的剪刀弹层。')
+            x, y, right, bottom = WIDE_SCISSORS_REGION
+            preview = Image.fromarray(frame[y:bottom, x:right, ::-1])
+            self.events.put(('friend_growth_picker', (preview, crop, (device.device, image.size))))
 
-    def show_friend_crop_picker(self, image, crop, samples):
-        from PIL import ImageDraw
-        from friend_harvest import SIZE, friend_crop_sample_path
-        canvas = image.resize(SIZE, Image.Resampling.LANCZOS).crop((0, 510, SIZE[0], 1100))
-        draw = ImageDraw.Draw(canvas)
+        self.launch_garden_tool('录入成长期样本', work, return_from='好友花园',
+                                prepare='在好友花园打开目标作物的成长期画面。不要选幼苗或已成熟作物。')
+
+    def show_friend_growth_picker(self, image, crop, source):
+        from high_friend_growth import save_growth_sample
+        window = self.dialog_window('录入成长期样本')
+        ttk.Label(window, text=f'绑定作物：{crop}。拖框选一株成长期作物最有辨识度的部分，不含土地、其他植株或剪刀。',
+                  wraplength=580).pack(padx=8, pady=6)
+        preview = image.copy()
+        preview.thumbnail((630, max(250, window.winfo_screenheight()-180)), Image.Resampling.LANCZOS)
+        canvas = tk.Canvas(window, width=preview.width, height=preview.height, cursor='crosshair', highlightthickness=0)
+        photo = ImageTk.PhotoImage(preview, master=window)
+        canvas.image = photo
+        canvas.create_image(0, 0, image=photo, anchor='nw')
+        canvas.pack(padx=8)
         points = []
-        for (x, y), patch in samples:
-            y -= 510
-            draw.rectangle((x-20, y-16, x+20, y+16), outline='#70ffe0', width=2)
-            points.append((x, y, patch))
-        window = self.dialog_window('录入好友成熟作物样本')
-        ttk.Label(window, text=f'点击框内的一株「{crop}」。请选择花朵清晰可见的地块。').pack(pady=8)
+        def begin(event):
+            points[:] = [event.x, event.y, event.x, event.y]
+        def update(event):
+            if not points:
+                return
+            points[2:] = [event.x, event.y]
+            canvas.delete('growth_box')
+            canvas.create_rectangle(*points, outline='#49e6a1', width=2, tags='growth_box')
+        def save():
+            if not points:
+                return
+            x1, x2 = sorted(max(0, min(preview.width, p)) for p in points[::2])
+            y1, y2 = sorted(max(0, min(preview.height, p)) for p in points[1::2])
+            box = (round(x1*image.width/preview.width), round(y1*image.height/preview.height),
+                   round(x2*image.width/preview.width), round(y2*image.height/preview.height))
+            try:
+                with self.save_garden_selection(source):
+                    save_growth_sample(DATA, crop, image.crop(box))
+            except (OSError, RuntimeError, ValueError, FarmStopped) as exc:
+                messagebox.showerror('保存成长期样本失败', str(exc), parent=window)
+                return
+            self.log(f'已绑定「{crop}」成长期样本，仅用于高阶好友复访，不作为采集凭证。')
+            window.destroy()
+        canvas.bind('<ButtonPress-1>', begin)
+        canvas.bind('<B1-Motion>', update)
+        canvas.bind('<ButtonRelease-1>', update)
+        ttk.Button(window, text='保存成长期样本', command=save).pack(pady=7)
+
+    def capture_friend_crop(self, crop=None, *, new=False, probe=False):
+        from types import SimpleNamespace
+        from friend_harvest import SIZE, SMALL_SCISSORS_REGION, WIDE_SCISSORS_REGION, FriendHarvester
+        if crop is None:
+            crop = self.farm_friend_crop.get()
+        if crop == ALL_FRIEND_CROPS:
+            messagebox.showinfo('请选择作物', '请先选择一个品种，或点击「新增采集作物」。')
+            return
+
+        def work(device):
+            helper = FriendHarvester(SimpleNamespace(device=device, data=DATA, log=self.log,
+                                                   vision=SimpleNamespace(assets=ROOT / 'assets' / 'farm')))
+            started = time.perf_counter()
+            image = device.screenshot('friend_crop_sample')
+            frame = helper.image_frame(image)
+            self.log(f'好友作物录入诊断｜目标：{crop}｜截图 {image.width}×{image.height}，'
+                     f'归一化 {SIZE[0]}×{SIZE[1]}，取图及归一化 {(time.perf_counter() - started) * 1000:.0f} 毫秒。')
+            overlay_score, _ = helper.match(frame, 'large_scissors')
+            overlay_result = '检测到' if overlay_score >= .80 else '未检测到'
+            self.log(f'好友作物录入诊断｜大剪刀弹层：{overlay_result}（{overlay_score:.3f}，阈值 0.80）。')
+            if overlay_score >= .80:
+                helper.harvest_diagnostic(frame,'friend_crop_scissors_overlay')
+                raise FarmStopped('大剪刀弹层遮住了好友花园。请先关闭大剪刀，保留地块上的小剪刀，再录入成熟作物。')
+            home_score, home = helper.require_return_home(frame)
+            self.log(f'好友作物录入诊断｜回家按钮：{home_score:.3f}，中心 {home}（阈值 0.84）。')
+            probe_context = None
+            if probe:
+                positions = helper.probe_positions()
+                calibration = helper.probe_calibration(frame)
+                if positions is None or calibration is None:
+                    raise FarmStopped('无法确认预筛所需的花圃下沿。请打开花圃完整可见的好友花园，关闭弹层后重新设置预筛位置。')
+                probe_context = positions, calibration
+            started = time.perf_counter()
+            region = WIDE_SCISSORS_REGION if probe else SMALL_SCISSORS_REGION
+            markers = helper.scan_markers(frame, region)
+            samples = [sample for marker in markers
+                       if (sample := helper.crop_patch(frame, marker, markers)) is not None]
+            self.log(f'好友作物录入诊断｜小剪刀扫描范围 {region}（归一化坐标），'
+                     f'识别到 {len(markers)} 个，可用取样框 {len(samples)} 个，'
+                     f'因遮挡或越界排除 {len(markers) - len(samples)} 个，'
+                     f'耗时 {(time.perf_counter() - started) * 1000:.0f} 毫秒。')
+            if not samples:
+                raise FarmStopped('没有找到未遮挡的可采作物。请换一个有目标作物和小剪刀的好友花园。')
+            self.events.put(('friend_crop_picker', (image, crop, samples, new, probe_context,
+                                                 (device.device, image.size))))
+        title = '设置预筛位置' if probe else '新增采集作物' if new else '录入成熟作物样本'
+        self.launch_garden_tool(title, work, return_from='好友花园',
+                                prepare='在手机打开好友花园，关闭弹层，让目标作物和小剪刀清晰可见。')
+
+    def show_friend_crop_picker(self, image, crop, samples, new=False, probe_context=None, source=None):
+        from PIL import ImageDraw
+        from friend_harvest import SIZE
+        half_width, half_height = 20, 16
+        default_top, default_bottom = 510, 1100
+        top = max(0, min(default_top, min((y - half_height for (_, y), _ in samples), default=default_top)))
+        bottom = min(SIZE[1], max(default_bottom,
+                                  max((y + half_height + 1 for (_, y), _ in samples), default=default_bottom)))
+        canvas = image.resize(SIZE, Image.Resampling.LANCZOS).crop((0, top, SIZE[0], bottom))
+        draw = ImageDraw.Draw(canvas)
+        for (x, y), _ in samples:
+            draw.rectangle((x-half_width, y-top-half_height, x+half_width, y-top+half_height),
+                           outline='#70ffe0', width=2)
+        window = self.dialog_window('设置预筛位置' if probe_context else '录入好友成熟作物样本')
+        preview_width, preview_height = canvas.size
+        if top != default_top or bottom != default_bottom:
+            canvas.thumbnail((preview_width, max(280, window.winfo_screenheight() - 145)), Image.Resampling.LANCZOS)
+        x_scale, y_scale = preview_width / canvas.width, preview_height / canvas.height
+
+        def show_example():
+            try:
+                with Image.open(ROOT / 'docs' / 'friend-crop-selection-example.png') as image:
+                    example_photo = ImageTk.PhotoImage(image, master=window)
+            except OSError:
+                messagebox.showerror('无法打开选株示例', '请检查安装包是否已完整解压。', parent=window)
+                return
+            example = tk.Toplevel(window)
+            example.title('怎样选一株成熟作物')
+            example.transient(window)
+            picture = ttk.Label(example, image=example_photo)
+            picture.image = example_photo
+            picture.pack(padx=8, pady=8)
+            ttk.Button(example, text='返回选株', command=example.destroy).pack(pady=(0, 8))
+
+        instructions = ttk.Frame(window)
+        instructions.pack(fill='x', padx=10, pady=8)
+        text = f'找到带小剪刀的「{crop}」，点击花朵上的绿色框。'
+        if probe_context:
+            text += '这次保存的是该地块的位置，预筛会使用已录入的作物样本。'
+        prompt = ttk.Label(instructions, text=text, wraplength=460)
+        prompt.pack(side='left', fill='x', expand=True)
+        ttk.Button(instructions, text='查看选株示例', command=show_example).pack(side='right', padx=(8, 0))
         photo = ImageTk.PhotoImage(canvas, master=window)
         preview = ttk.Label(window, image=photo, cursor='crosshair'); preview.image = photo; preview.pack()
 
         def choose(event):
-            hits = [patch for x, y, patch in points if abs(event.x-x) <= 20 and abs(event.y-y) <= 16]
+            click_x, click_y = event.x * x_scale, event.y * y_scale + top
+            hits = [(x, y, patch) for (x, y), patch in samples
+                    if abs(click_x-x) <= half_width and abs(click_y-y) <= half_height]
             if len(hits) != 1:
                 return
-            patch = hits[0][2:-2, 2:-2, ::-1]
+            x, y, selected = hits[0]
+            if probe_context:
+                positions, (wide, (dx, dy)) = probe_context
+                try:
+                    with self.save_garden_selection(source):
+                        positions.reload()
+                        positions.save(**{crop: (x - dx, y - dy, int(wide))})
+                except (OSError, RuntimeError, ValueError, FarmStopped) as exc:
+                    messagebox.showerror('保存预筛位置失败', str(exc), parent=window)
+                    return
+                self.log(f'{positions.context}已保存「{crop}」的预筛位置。启用「固定一株预筛」后生效。')
+                window.destroy()
+                return
+            patch = selected[2:-2, 2:-2, ::-1]
             path = friend_crop_sample_path(DATA, crop)
             try:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                Image.fromarray(patch).save(path)
-            except OSError as exc:
+                with self.save_garden_selection(source):
+                    if new and (path.exists() or any(name.casefold() == crop.casefold()
+                                                      for name in friend_crop_choices(DATA))):
+                        raise ValueError('该品种已有样本，请从列表选中后重新录入。')
+                    save_device_seed(Image.fromarray(patch), path)
+            except (OSError, RuntimeError, ValueError, FarmStopped) as exc:
                 messagebox.showerror('保存样本失败', str(exc), parent=window)
                 return
+            if new:
+                self.farm_friend_crop.set(crop)
+                self.refresh_friend_crop_choices()
+                self.save_farm_preference('friend_crop')
             self.log(f'已保存「{crop}」好友成熟作物样本。')
             window.destroy()
         preview.bind('<Button-1>', choose)
 
-    def redetect_farm_grid(self):
+    def redetect_farm_grid(self, *, title='重新检测地块'):
+        use_model = self.farm_local_seedbar_model.get()
+        model_diagnostics = self.farm_local_model_diagnostics.get()
         auto_open = self.farm_auto_open.get()
-        def work(device):
-            with FarmRunLock(DATA):
-                device.connect()
-                runner = FarmRunner(device, ROOT / 'assets' / 'farm', DATA, '检测', 1,
-                                    ROOT / 'assets' / 'farm' / 'yellow.png', self.stop, self.log,
-                                    auto_open=auto_open)
-                try:
-                    image = runner.prepare_garden()
-                    runner.vision.board_position(image, force=True)
-                    runner.detect_daily_grid(image, force=True)
-                except Exception as exc:
-                    runner.diagnostic(str(exc))
-                    raise
-        self.launch(work)
+        control = self.garden_control
 
-    def show_farm_crop_picker(self, image, crop, bar, path=None):
+        def work(device):
+            stop = device.manual_window or self.stop
+            runner = FarmRunner(device, ROOT / 'assets' / 'farm', DATA, '检测', 1,
+                                ROOT / 'assets' / 'farm' / 'yellow.png', stop, self.log,
+                                auto_open=auto_open and device.manual_window is None,
+                                local_model_diagnostics=model_diagnostics)
+
+            def ask_on_ui(kind, payload):
+                answered = threading.Event()
+                selected = []
+                self.events.put((kind, (payload, stop, answered, selected)))
+                while not stop.is_set() and not answered.wait(.2):
+                    pass
+                return selected[0] if selected and not stop.is_set() else None
+
+            try:
+                image = runner.screenshot()
+                if auto_open and device.manual_window is None and not runner.vision.is_garden_frame(runner.vision.bgr(image)):
+                    try:
+                        image = runner.prepare_garden()
+                    except GardenPositionUnavailable:
+                        image = runner.screenshot()
+                runner.require_calibration_frame(image)
+                try:
+                    runner.vision.board_position(image, force=True)
+                except GardenPositionUnavailable:
+                    saved = runner.calibrate_decorated_board(
+                        image, use_model, lambda previews: ask_on_ui('farm_grid_preview', previews),
+                        choose_outline=lambda screenshot: ask_on_ui('farm_grid_outline', screenshot),
+                        choose_corners=lambda screenshot: ask_on_ui('farm_grid_corners', screenshot))
+                else:
+                    runner.detect_daily_grid(image, force=True)
+                    saved = True
+                if saved and control is not None and self.garden_control is control:
+                    control.farm_calibration_confirmed.set()
+                    control.wake.set()
+                return saved
+            except Exception as exc:
+                runner.diagnostic(str(exc))
+                raise
+
+        self.launch_garden_tool(title, work, seconds=105 if use_model else 45, repair_garden=True,
+                                prepare='在手机打开自己的花园，关闭遮挡地块的面板。')
+
+    def show_farm_grid_outline(self, image, stop, answered, selected):
+        if stop.is_set():
+            answered.set()
+            return
+        window = self.dialog_window('框选整片花园地块', transient=True)
+        ttk.Label(window, text='拖一个矩形框住整片地块的外缘，不用逐格框选。框选只用来缩小候选，下一步仍要确认编号。',
+                  wraplength=480).pack(padx=12, pady=8)
+        preview = image.copy()
+        preview.thumbnail((500, max(260, min(680, window.winfo_screenheight() - 240))), Image.Resampling.LANCZOS)
+        width, height = preview.size
+        canvas = tk.Canvas(window, width=width, height=height, highlightthickness=0)
+        canvas.image = ImageTk.PhotoImage(preview, master=window)
+        canvas.create_image(0, 0, anchor='nw', image=canvas.image)
+        canvas.pack(padx=12)
+        start = None
+        box = None
+
+        def close(use_box=False):
+            if use_box and box is not None and not stop.is_set():
+                selected.append(tuple(round(value * image.size[i % 2] / preview.size[i % 2])
+                                      for i, value in enumerate(box)))
+            answered.set()
+            window.destroy()
+
+        row = ttk.Frame(window)
+        row.pack(pady=10)
+        use = ttk.Button(row, text='查看编号预览', state='disabled', command=lambda: close(True))
+        use.pack(side='left', padx=6)
+        ttk.Button(row, text='跳过框选', command=close).pack(side='left', padx=6)
+
+        def point(event):
+            return min(width, max(0, event.x)), min(height, max(0, event.y))
+
+        def begin(event):
+            nonlocal start, box
+            start, box = point(event), None
+            canvas.delete('outline')
+            use.configure(state='disabled')
+
+        def drag(event):
+            nonlocal box
+            if start is None:
+                return
+            x, y = point(event)
+            left, right = sorted((start[0], x))
+            top, bottom = sorted((start[1], y))
+            canvas.delete('outline')
+            canvas.create_rectangle(left, top, right, bottom, outline='#ffdc49', width=3, tags='outline')
+            box = (left, top, right, bottom) if right-left >= width*.15 and bottom-top >= height*.05 else None
+            use.configure(state='normal' if box else 'disabled')
+
+        def check_expired():
+            if stop.is_set():
+                close()
+            else:
+                window.after(300, check_expired)
+
+        canvas.bind('<Button-1>', begin)
+        canvas.bind('<B1-Motion>', drag)
+        canvas.bind('<ButtonRelease-1>', drag)
+        window.protocol('WM_DELETE_WINDOW', close)
+        window.after(300, check_expired)
+
+    def show_farm_grid_corners(self, image, stop, answered, selected):
+        if stop.is_set():
+            answered.set()
+            return
+        window = self.dialog_window('手动标记四角地块中心', transient=True)
+        names = ('最上方', '最右侧', '最下方', '最左侧')
+        ttk.Label(window, text='在电脑截图上按「上 → 右 → 下 → 左」点击四个角落地块的土面中心。'
+                               '有作物时标在根部，不点花顶或底座外边；底座贴边不影响校准。',
+                  wraplength=470).pack(padx=12, pady=6)
+        prompt = ttk.Label(window, text='')
+        prompt.pack(pady=(0, 6))
+        preview = image.copy()
+        preview.thumbnail((560, max(240, min(705, window.winfo_screenheight()-220))), Image.Resampling.LANCZOS)
+        width, height = preview.size
+        canvas = tk.Canvas(window, width=width, height=height, highlightthickness=0)
+        canvas.image = ImageTk.PhotoImage(preview, master=window)
+        canvas.create_image(0, 0, anchor='nw', image=canvas.image)
+        canvas.pack(padx=12)
+        points = []
+        row = ttk.Frame(window)
+        row.pack(pady=10)
+
+        def close(use_points=False):
+            if use_points and len(points) == 4 and not stop.is_set():
+                selected.append(tuple((min(image.width-1, round(x*image.width/width)),
+                                       min(image.height-1, round(y*image.height/height))) for x, y in points))
+            answered.set()
+            window.destroy()
+
+        use = ttk.Button(row, text='查看编号预览', command=lambda: close(True))
+        use.pack(side='left', padx=5)
+        def undo_point():
+            if points:
+                points.pop()
+                redraw()
+
+        undo = ttk.Button(row, text='撤销上一步', command=undo_point)
+        undo.pack(side='left', padx=5)
+        ttk.Button(row, text='取消', command=close).pack(side='left', padx=5)
+
+        def redraw():
+            canvas.delete('corners')
+            for i, (x, y) in enumerate(points, 1):
+                canvas.create_oval(x-8, y-8, x+8, y+8, outline='#ffdc49', width=2, tags='corners')
+                canvas.create_text(x, max(9, y-17), text=str(i), fill='#ffdc49', tags='corners')
+            prompt.configure(text=(f'第 {len(points)+1}/4 步：点击{names[len(points)]}地块的中心'
+                                   if len(points) < 4 else '已标选四角；下一步请核对每块地的编号。'))
+            use.configure(state='normal' if len(points) == 4 else 'disabled')
+            undo.configure(state='normal' if points else 'disabled')
+
+        def select(event):
+            if len(points) < 4 and 0 <= event.x < width and 0 <= event.y < height and not stop.is_set():
+                points.append((event.x, event.y))
+                redraw()
+
+        def check_expired():
+            if stop.is_set():
+                close()
+            else:
+                window.after(300, check_expired)
+
+        redraw()
+        canvas.bind('<Button-1>', select)
+        window.protocol('WM_DELETE_WINDOW', close)
+        window.after(300, check_expired)
+
+    def show_farm_grid_preview(self, previews, stop, answered, selected):
+        if stop.is_set():
+            answered.set()
+            return
+        window = self.dialog_window('确认花园地块位置', transient=True)
+        ttk.Label(window, text='请核对编号是否都在对应的地块内。确认前请保持手机花园视角不动。',
+                  wraplength=520).pack(padx=12, pady=8)
+        canvas = ttk.Label(window)
+        canvas.pack(padx=12)
+        choice = tk.IntVar(window, value=1)
+        candidate_note = ttk.Label(window, wraplength=520)
+        candidate_note.pack(padx=12, pady=(4, 0))
+
+        def update_preview(*_):
+            image = previews[choice.get() - 1].copy()
+            candidate_note.configure(text=(
+                '旧校准候选（同机历史记录，已用当前画面复核；确认后才保存）。'
+                if image.info.get('legacy_outfit') else '按当前画面生成的网格候选。'
+            ))
+            image.thumbnail((600, max(280, min(680, window.winfo_screenheight() - 240))),
+                            Image.Resampling.LANCZOS)
+            canvas.image = ImageTk.PhotoImage(image)
+            canvas.configure(image=canvas.image)
+
+        if len(previews) > 1:
+            selector = ttk.Combobox(window, textvariable=choice, state='readonly',
+                                    values=list(range(1, len(previews) + 1)), width=8)
+            selector.pack(pady=6)
+            selector.bind('<<ComboboxSelected>>', update_preview)
+        update_preview()
+
+        def close(save):
+            if save and not stop.is_set():
+                selected.append(choice.get() - 1)
+            answered.set()
+            window.destroy()
+
+        def check_expired():
+            if stop.is_set():
+                close(False)
+            else:
+                window.after(300, check_expired)
+
+        row = ttk.Frame(window)
+        row.pack(pady=10)
+        ttk.Button(row, text='确认并复核', command=lambda: close(True)).pack(side='left', padx=6)
+        ttk.Button(row, text='取消', command=lambda: close(False)).pack(side='left', padx=6)
+        window.protocol('WM_DELETE_WINDOW', lambda: close(False))
+        window.after(300, check_expired)
+
+    def show_farm_crop_picker(self, image, crop, bar, path=None, source=None):
         window = self.dialog_window('点击要循环种植的作物图标')
         left, top, right, bottom = bar
         ratio = (bottom - top) / 130
@@ -1675,8 +3266,9 @@ class App:
             if not 45 * ratio <= event.y <= 90 * ratio:
                 messagebox.showinfo('提示', '请点击作物图片的中心，不要点击数量。', parent=window); return
             try:
-                save_template(virtual, DATA, crop, x, y, bar=bar, path=path)
-            except (OSError, ValueError) as exc:
+                with self.save_garden_selection(source):
+                    save_template(virtual, DATA, crop, x, y, bar=bar, path=path)
+            except (OSError, RuntimeError, ValueError, FarmStopped) as exc:
                 messagebox.showerror('无法采集图标', str(exc), parent=window); return
             self.farm_crop.set(crop)
             self.update_farm_icon_status()
@@ -1714,8 +3306,17 @@ class App:
         self.screen_awake.configure(enabled, interval)
         return True
 
-    def start_screen_awake(self, device, target):
-        self.screen_awake.start(lambda: wake_selected_device(device, target))
+    def start_screen_awake(self, device, target, wireless=None):
+        if wireless is None:
+            self.screen_awake.start(lambda: wake_selected_device(device, target))
+            return
+
+        def wake():
+            if wireless.next_round is not None:
+                raise ConnectionError('正在等待同一台手机通过无线重连验证')
+            wake_selected_device(device, device.device)
+
+        self.screen_awake.start(wake)
 
     def save_farm_preference(self, key):
         """Save the edited field independently; never publish an invalid value."""
@@ -1728,10 +3329,12 @@ class App:
                 changes = {key: value}
             elif key == 'friend_interval_ms':
                 changes = {key: self.friend_click_settings()}
+            elif key == 'friend_refresh_interval_seconds':
+                changes = self.friend_refresh_settings()
             elif key == 'friend_crop':
                 value = self.farm_friend_crop.get()
-                if value not in FRIEND_CROP_CHOICES:
-                    return False
+                if value != ALL_FRIEND_CROPS:
+                    friend_crop_sample_path(DATA, value)
                 changes = {key: value}
             elif key in self.SWIPE_SETTINGS:
                 changes = {key: self.swipe_speed_setting(key)}
@@ -1752,21 +3355,28 @@ class App:
                     'auto_open': self.farm_auto_open,
                     'grid_model_beta': self.farm_grid_model_beta,
                     'local_seedbar_model': self.farm_local_seedbar_model,
+                    'local_model_diagnostics': self.farm_local_model_diagnostics,
                     'slow_mode': self.farm_slow_mode,
                     'scheduled': self.farm_schedule,
                     'burn_in_capture': self.farm_burn_in_capture,
                     'auto_recover': self.farm_auto_recover,
                     'friend_harvest': self.farm_friend_harvest,
+                    'friend_harvest_high': self.farm_friend_harvest_high,
                     'friend_fast_mode': self.farm_friend_fast_mode,
+                    'friend_high_record': self.farm_friend_high_record,
+                    'friend_crop_probe': self.farm_friend_crop_probe,
                     'close_star_after_planting': self.farm_close_star,
                     'overlay_when_star_closed': self.farm_overlay_when_closed,
                 }
                 changes = {key: choices[key].get()}
-                if key in ('friend_harvest', 'close_star_after_planting', 'overlay_when_star_closed'):
+                if key in ('friend_harvest','friend_harvest_high') and changes[key]:
+                    other = 'friend_harvest_high' if key == 'friend_harvest' else 'friend_harvest'
+                    changes[other] = False
+                if key in ('friend_harvest', 'friend_harvest_high', 'close_star_after_planting', 'overlay_when_star_closed'):
                     changes.update(close_star_after_planting=self.farm_close_star.get(),
                                    overlay_when_star_closed=self.farm_close_star.get() and self.farm_overlay_when_closed.get())
         except ValueError as exc:
-            if key in self.SWIPE_SETTINGS:
+            if key in self.SWIPE_SETTINGS or key == 'friend_refresh_interval_seconds':
                 self.farm_settings_status.set(str(exc) + ' 保留上次有效值。')
             else:
                 self.farm_settings_status.set('参数无效：间隔须为 50～3000 毫秒整数，成熟时间须为 0.1～1440 分钟；保留上次有效值。')
@@ -1783,6 +3393,11 @@ class App:
         except (OSError, ValueError) as exc:
             self.farm_settings_status.set('保存设置失败：' + str(exc))
             return False
+        if key in ('friend_harvest','friend_harvest_high'):
+            for field,var in (('friend_harvest',self.farm_friend_harvest),
+                              ('friend_harvest_high',self.farm_friend_harvest_high)):
+                if field in changes and var.get() != changes[field]:
+                    var.set(changes[field])
         if key == 'minutes':
             self.update_farm_icon_status()
         control = self.garden_control
@@ -1790,7 +3405,9 @@ class App:
             live = dict(changes)
             if key != 'minutes': live.pop('minutes', None)
             control.configure_runtime(live, crop=crop, name=name)
-        if self.scheduled_farm_running:
+        if key == 'local_model_diagnostics':
+            status = '已保存。后续实际调用本地模型时生效。'
+        elif self.scheduled_farm_running:
             status = '已保存。已启动或登记的 Windows 任务使用原有设置。'
         elif key in self.SWIPE_SETTINGS:
             status = '已保存。普通循环下次对应滑动生效，作物倒计时继续。'
@@ -1799,7 +3416,26 @@ class App:
         self.farm_settings_status.set(status)
         return True
 
-    def start_friend_loop(self):
+    def start_high_friend_loop(self):
+        self.start_friend_loop(mode='high')
+
+    def check_high_friend_settings(self):
+        try:
+            if not HighFriendList(DATA).entries():
+                messagebox.showinfo('名单为空', '请先添加要搜索的星空专属 ID。')
+                return False
+        except (OSError, ValueError) as exc:
+            messagebox.showerror('高阶好友设置不可用', str(exc))
+            return False
+        if self.farm_friend_crop.get() == ALL_FRIEND_CROPS:
+            messagebox.showinfo('请选择作物', '高阶好友搜索须指定一种要采集的作物。')
+            return False
+        return True
+
+    def start_friend_loop(self, mode='normal'):
+        if mode == 'high' and self.task_button_state('friends') != 'idle':
+            messagebox.showinfo('好友采集运行中', '请先暂停当前好友采集，再切换模式。'); return
+        if mode == 'high' and not self.check_high_friend_settings(): return
         if not self.update_screen_awake(): return
         if self.running and self.garden_control is None:
             messagebox.showinfo('提示', '当前任务仍在运行，请先暂停。'); return
@@ -1817,6 +3453,7 @@ class App:
             messagebox.showerror('好友采集设置无效', '间隔须为 50～3000 毫秒的整数。'); return
         if not self.save_farm_preference('friend_interval_ms'): return
         if not self.save_farm_preference('friend_refresh_speed'): return
+        if not self.save_farm_preference('friend_refresh_interval_seconds'): return
         if not self.save_farm_preference('friend_crop'): return
         if not self.check_friend_crop_sample(): return
         refresh_speed = self.swipe_speed_setting('friend_refresh_speed')
@@ -1824,10 +3461,14 @@ class App:
         control = self.garden_control if already_running else GardenControl(self.stop)
         try:
             control.start_friends(interval, self.farm_auto_recover.get(), refresh_speed=refresh_speed,
-                                  crop=self.farm_friend_crop.get(), fast_mode=self.farm_friend_fast_mode.get())
+                                  mode=mode, record_high=self.farm_friend_high_record.get(),
+                                  crop=self.farm_friend_crop.get(), fast_mode=self.farm_friend_fast_mode.get(),
+                                  crop_probe=self.farm_friend_crop_probe.get(),
+                                  refresh_interval=self.friend_refresh_settings()['friend_refresh_interval_seconds'])
         except RuntimeError as exc:
             messagebox.showinfo('任务正在停止', str(exc)); return
-        self.log(f'已启用好友采集，采集作物：{self.farm_friend_crop.get()}，间隔 {interval} 毫秒。')
+        task = '搜索高阶好友并采集' if mode == 'high' else '好友采集'
+        self.log(f'已启用{task}，采集作物：{self.farm_friend_crop.get()}，间隔 {interval} 毫秒。')
         if not already_running:
             self.garden_control = control
             self.launch_garden(control)
@@ -1868,6 +3509,7 @@ class App:
         alerts = self.garden_alerts
         def work(device):
             with FarmRunLock(DATA):
+                assert_no_extreme_pending(DATA)
                 self.require_garden_automation()
                 alerts.clear(suspended=False)
                 alerts.bind(device.hdc, device.address)
@@ -1922,11 +3564,55 @@ class App:
                     return FarmRunner(device, ROOT / 'assets' / 'farm', DATA, '好友采集', 1,
                                       ROOT / 'assets' / 'farm' / 'yellow.png', self.stop, self.log,
                                       friend_interval_ms=interval, settings_provider=control.runtime_settings)
-                self.start_screen_awake(device, target)
+                if not device.address and valid_tcp_address(target):
+                    device.address = target
+                    self.log(f'无线重连｜自动识别已连接的 TCP 目标 {target}')
+                    self.events.put(('wireless_target_changed', ('', target)))
+                wireless = None
+                if device.address:
+                    def reconnected(old, current):
+                        self.sync_wol_connection(device.hdc, current, wireless.fingerprint, self.stop)
+                        alerts.bind(device.hdc, current, connection_restored=True)
+                        if old != current:
+                            self.events.put(('wireless_target_changed', (old, current)))
+
+                    wireless = WirelessGardenRecovery(device, control, lambda: load_tcp_history(self.tcp_history_path),
+                                                       self.log, reconnected)
+                    device.verified_fingerprint = wireless.fingerprint
+                    self.sync_wol_connection(device.hdc, target, wireless.fingerprint, self.stop)
+                    self.start_screen_awake(device, target, wireless)
+                else:
+                    self.start_screen_awake(device, target)
+                def restore_reminder(target):
+                    if not control.farm_enabled.is_set():
+                        return
+                    try:
+                        if cancel_automatic_reminder(DATA, target, getattr(device, 'verified_fingerprint', None),
+                                                     defer_if_busy=True):
+                            self.log('原手机通信已恢复，已请求结束自动开启的外出收获提醒。')
+                    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                        self.log(f'撤销自动外出收获提醒失败：{exc}。可点击「结束外出模式」。')
+
+                restore_reminder(target)
+
+                def offline_reminder(target, minutes):
+                    try:
+                        job = arm_automatic_reminder(DATA, ROOT, target, minutes, self.log,
+                                                     getattr(device, 'verified_fingerprint', None))
+                        at = job.get('catch_up_at', job['trigger_at'])
+                        due = datetime.fromtimestamp(at).strftime('%Y-%m-%d %H:%M:%S')
+                        self.log(f'HDC 断线持续到业务检查前 10 秒，已自动开启外出收获提醒。首次触发预计 {due}。')
+                    except HarvestMaturityUnconfirmed:
+                        self.log('未开启自动外出收获提醒：没有这台手机已确认的成熟时间。设备恢复后先完成一次种植检查。')
+                    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                        self.log(f'自动开启外出收获提醒失败：{str(exc).rstrip("。！.!")}。请在设备在线时检查「测试外出推送」。')
+
                 try:
                     GardenCoordinator(device, control, make_farm, make_friend, self.log, alerts,
                                       make_orders=lambda: self.make_garden_orders(device, settings_provider=control.runtime_settings),
-                                      make_capture=lambda stop: GardenCapture(device, ROOT, DATA, stop, self.log, STAR_BUNDLE)).run()
+                                      make_capture=lambda stop: GardenCapture(device, ROOT, DATA, stop, self.log, STAR_BUNDLE),
+                                      wireless=wireless, offline_reminder=offline_reminder,
+                                      connection_restored=restore_reminder).run()
                 finally:
                     self.screen_awake.stop()
         if self.launch(work) is False:
@@ -1950,6 +3636,17 @@ class App:
             self.log('已请求暂停好友采集；种植倒计时继续。')
         else:
             self.log('好友采集当前未运行。')
+
+    def friend_refresh_settings(self):
+        unit = self.farm_friend_refresh_unit.get()
+        try:
+            value = float(self.farm_friend_refresh_value.get().strip())
+            seconds = round(value * (60 if unit == '分钟' else 1), 6)
+            if unit not in ('秒', '分钟') or not 1 <= seconds <= 86400:
+                raise ValueError
+        except ValueError as exc:
+            raise ValueError('刷新好友间隔须为 1 秒至 24 小时。') from exc
+        return {'friend_refresh_interval_seconds': seconds, 'friend_refresh_unit': unit}
 
     def friend_click_settings(self):
         interval = int(self.farm_friend_interval_ms.get().strip())
@@ -2004,12 +3701,20 @@ class App:
             messagebox.showerror('点击间隔无效', '请输入 50 至 3000 之间的整数（毫秒）。'); return
         device_batch = self.farm_device_batch.get()
         auto_open, scheduled = self.farm_auto_open.get(), self.farm_schedule.get()
-        friend_harvest = self.farm_friend_harvest.get()
-        if friend_harvest and not self.check_friend_crop_sample(): return
+        friend_harvest_high = self.farm_friend_harvest_high.get()
+        friend_harvest = self.farm_friend_harvest.get() and not friend_harvest_high
+        if scheduled and (friend_harvest or friend_harvest_high):
+            messagebox.showerror('模式不兼容', '定时模式会关闭程序，等待期间无法采集好友；请取消其中一个选项。'); return
+        if friend_harvest_high and not self.check_high_friend_settings(): return
+        if (friend_harvest or friend_harvest_high) and not self.check_friend_crop_sample(): return
         try:
             friend_interval = self.friend_click_settings()
         except ValueError:
             messagebox.showerror('好友采集设置无效', '间隔须为 50～3000 毫秒的整数。'); return
+        try:
+            refresh_settings = self.friend_refresh_settings()
+        except ValueError as exc:
+            messagebox.showerror('刷新好友间隔无效', str(exc)); return
         try:
             swipe_speeds = {key: self.swipe_speed_setting(key) for key in self.SWIPE_SETTINGS}
         except ValueError as exc:
@@ -2018,10 +3723,8 @@ class App:
         burn_in_capture = capture_setting is not None and capture_setting.get()
         if burn_in_capture and (scheduled or not auto_open):
             messagebox.showerror('防烧屏兼容模式', '请使用普通循环并勾选自动打开鸿蒙星空。Windows 定时种植每轮会退出程序并结束手机采集会话。'); return
-        if scheduled and friend_harvest:
-            messagebox.showerror('模式不兼容', '定时模式会关闭程序，等待期间无法采集好友；请取消其中一个选项。'); return
-        if self.farm_close_star.get() and (friend_harvest or not auto_open):
-            messagebox.showerror('模式不兼容', '等待期间关闭元服务需要开启自动打开，且不能同时自动采集好友。'); return
+        if self.farm_close_star.get() and not auto_open:
+            messagebox.showerror('需要自动打开', '等待期间关闭元服务需要开启自动打开。'); return
         if scheduled and not auto_open:
             messagebox.showerror('需要自动打开', '定时启动模式需要勾选“检查前台并尝试自动打开鸿蒙星空”。'); return
         if scheduled and self.running:
@@ -2036,14 +3739,18 @@ class App:
             messagebox.showinfo('计划任务仍启用', '请先点击“取消定时任务”，再启动普通循环。'); return
         settings = {'crop': crop, 'minutes': minutes, 'custom_name': self.farm_custom_name.get().strip(),
                     'click_interval_ms': interval_ms, 'device_batch': device_batch, 'auto_open': auto_open,
-                    'scheduled': scheduled, 'friend_harvest': friend_harvest, 'friend_interval_ms': friend_interval,
+                    'scheduled': scheduled, 'friend_harvest': friend_harvest,
+                    'friend_harvest_high': friend_harvest_high, 'friend_interval_ms': friend_interval,
                     'friend_crop': self.farm_friend_crop.get(),
                     'friend_fast_mode': self.farm_friend_fast_mode.get(),
+                    'friend_high_record': self.farm_friend_high_record.get(),
+                    'friend_crop_probe': self.farm_friend_crop_probe.get(),
                     'burn_in_capture': burn_in_capture,
-                    **swipe_speeds,
+                    **swipe_speeds, **refresh_settings,
                     'auto_recover': self.farm_auto_recover.get(),
                     'grid_model_beta': self.farm_grid_model_beta.get(),
                     'local_seedbar_model': self.farm_local_seedbar_model.get(),
+                    'local_model_diagnostics': self.farm_local_model_diagnostics.get(),
                     'slow_mode': self.farm_slow_mode.get(),
                     'close_star_after_planting': self.farm_close_star.get(),
                     'overlay_when_star_closed': self.farm_close_star.get() and self.farm_overlay_when_closed.get() and not burn_in_capture,
@@ -2061,6 +3768,8 @@ class App:
             if already_running:
                 self.garden_alerts.clear(suspended=False)
             self.log(f'已启用自动种植：{name}，成熟时间 {minutes:g} 分钟。')
+            if friend_harvest_high:
+                self.log('等待期间将按高阶好友名单搜索采集；种植与订单检查优先。')
             if not already_running:
                 self.garden_control = control
                 self.launch_garden(control)
@@ -2068,6 +3777,7 @@ class App:
         alerts = self.garden_alerts
         def work(device):
             with FarmRunLock(DATA):
+                assert_no_extreme_pending(DATA)
                 self.require_garden_automation()
                 alerts.clear(suspended=False)
                 alerts.bind(device.hdc, device.address)
@@ -2084,6 +3794,8 @@ class App:
                                     auto_open=auto_open, device_batch=device_batch,
                                     grid_model_beta=settings['grid_model_beta'],
                                     local_seedbar_model=settings['local_seedbar_model'],
+                                    local_model_diagnostics=settings['local_model_diagnostics'],
+                                    settings_provider=lambda: local_model_logging_preference(DATA),
                                     slow_mode=settings['slow_mode'],
                                     seedbar_scroll_speed=settings['seedbar_scroll_speed'],
                                     friend_harvest=friend_harvest, friend_interval_ms=friend_interval,
@@ -2100,7 +3812,8 @@ class App:
                     if planted and settings['close_star_after_planting']:
                         close_star_after_planting(device, self.log, settings['overlay_when_star_closed'])
                     old = read_job(DATA) or {}
-                    job = {'task_name': old.get('task_name', ''), 'crop': crop, 'name': name,
+                    job = {'task_name': old.get('task_name', ''), 'status': old.get('status'),
+                           'crop': crop, 'name': name,
                            'minutes': minutes, 'interval_ms': interval_ms, 'device_batch': device_batch,
                            'auto_recover': settings['auto_recover'],
                            'grid_model_beta': settings['grid_model_beta'],
@@ -2158,22 +3871,40 @@ class App:
             self.update_schedule_status()
 
     def end_harvest_reminder(self):
+        try:
+            if cancel_automatic_reminder(DATA):
+                self.log('已结束自动开启的外出收获提醒。')
+                self.update_schedule_status()
+                return
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+            messagebox.showerror('结束外出收获提醒失败', str(exc))
+            return
         self.cancel_farm_schedule(away=True)
 
     def cancel_farm_schedule(self, *, away=False):
-        if self.running:
-            messagebox.showinfo('提示', '请先暂停并等待当前任务结束。'); return
+        if not away and self.scheduled_farm_running:
+            messagebox.showinfo('提示', '请等待本次 Windows 定时种植操作结束。'); return
         try:
-            with FarmRunLock(DATA):
+            shared_lock = self.garden_control is not None
+            plan_name = None
+            with self.save_garden_selection():
                 job = read_job(DATA) or {}
                 is_away = job.get('kind') == HARVEST_REMINDER and job.get('status') != 'cancelled'
                 if is_away != away:
                     return
-                removed = cancel_job(DATA)
+                if shared_lock:
+                    # Keep slow Windows Task Scheduler work outside the coordinator lock.
+                    plan_name = mark_job_cancelled(DATA)
+                    removed = plan_name is not None
+                else:
+                    removed = cancel_job(DATA)
+            if plan_name is not None:
+                unregister_job(plan_name)
             if away:
                 self.log('外出模式已结束。可以重新启动自动种植。')
                 return
-            self.garden_alerts.clear()
+            if self.garden_control is None:
+                self.garden_alerts.clear()
             self.farm_schedule.set(False)
             settings_path = DATA / 'farm_settings.json'
             if settings_path.is_file():
@@ -2260,7 +3991,7 @@ class App:
     def update_schedule_status(self):
         self.harvest_reminder_active = False
         try:
-            job = read_job(DATA)
+            job = active_automatic_reminder(DATA) or read_job(DATA)
             if not job:
                 self.schedule_status.set('定时任务：未设置'); return
             state = job.get('status', 'unknown')
@@ -2280,7 +4011,8 @@ class App:
                         last = 'unconfirmed'
                     results = {'sending': '正在发送', 'sent': '华为已受理', 'missed': '已错过',
                                'unconfirmed': '发送结果未确认', 'needs_attention': job.get('last_error', '请查看日志')}
-                    detail = f'外出收获提醒：下次 {next_due}，每 {interval / 60:g} 分钟'
+                    mode = '外出收获提醒（自动开启）' if job.get('automatic') else '外出收获提醒'
+                    detail = f'{mode}：下次 {next_due}，每 {interval / 60:g} 分钟'
                     if last in results:
                         detail += '，最近一次尝试：' + results[last]
                     self.schedule_status.set(detail)
@@ -2348,6 +4080,118 @@ class App:
             window.transient(self.root)
         return window
 
+    @staticmethod
+    def _saved_preview_photo(image, master):
+        image = image.convert('RGBA')
+        if max(image.size) < 160:
+            scale = min(6, 360 // max(image.size))
+            image = image.resize(tuple(n * scale for n in image.size), Image.Resampling.NEAREST)
+        image.thumbnail((490, max(220, master.winfo_screenheight() - 235)), Image.Resampling.LANCZOS)
+        return ImageTk.PhotoImage(image, master=master)
+
+    def show_current_crop_preview(self, kind):
+        path, caption, _ = self.crop_preview_state(kind)
+        if path is None:
+            messagebox.showinfo('查看作物样本', caption)
+            return
+        try:
+            with Image.open(path) as source:
+                if source.width * source.height > 12_000_000:
+                    raise ValueError('图片过大')
+                image = source.convert('RGBA')
+        except (OSError, ValueError, Image.DecompressionBombError):
+            messagebox.showerror('查看作物样本', '已保存图片无法读取。')
+            return
+        window = self.dialog_window('查看作物样本', transient=True)
+        panel = ttk.Frame(window, padding=12); panel.pack(fill='both', expand=True)
+        name = self.farm_friend_crop.get() if kind == 'friend' else self.farm_crop.get()
+        ttk.Label(panel, text=f'{name} · {caption}（{image.width}×{image.height}）').pack(pady=(0, 8))
+        photo = self._saved_preview_photo(image, window)
+        label = ttk.Label(panel, image=photo); label.image = photo; label.pack()
+        ttk.Button(panel, text='查看全部样本与框选', command=self.show_saved_previews).pack(pady=(8, 0))
+
+    def show_saved_previews(self, query=''):
+        from saved_previews import entries, render
+        window = self.dialog_window('已保存样本与框选', transient=True)
+        window.geometry(f'{min(1000, max(580, window.winfo_screenwidth()-70))}x'
+                        f'{min(680, max(420, window.winfo_screenheight()-120))}')
+        panel = ttk.Frame(window, padding=12); panel.pack(fill='both', expand=True)
+        ttk.Label(panel, text='只查看本机已保存内容，不连接手机。未保存原图的框选只展示位置示意。').pack(anchor='w')
+        toolbar = ttk.Frame(panel); toolbar.pack(fill='x', pady=7)
+        ttk.Label(toolbar, text='按名称或分类查找').pack(side='left')
+        search = tk.StringVar(master=window, value=query if query != ALL_FRIEND_CROPS else '')
+        ttk.Entry(toolbar, textvariable=search).pack(side='left', fill='x', expand=True, padx=6)
+        panes = ttk.Panedwindow(panel, orient='horizontal'); panes.pack(fill='both', expand=True)
+        left = ttk.Frame(panes); right = ttk.Frame(panes, padding=(10, 0))
+        panes.add(left, weight=2); panes.add(right, weight=3)
+        tree = ttk.Treeview(left, columns=('title',), show='tree headings', selectmode='browse')
+        tree.heading('#0', text='分类'); tree.column('#0', width=120)
+        tree.heading('title', text='已保存内容'); tree.column('title', width=190)
+        scroll = ttk.Scrollbar(left, orient='vertical', command=tree.yview)
+        tree.configure(yscrollcommand=scroll.set)
+        tree.pack(side='left', fill='both', expand=True); scroll.pack(side='right', fill='y')
+        name = ttk.Label(right, font=('', 11, 'bold'), wraplength=480)
+        details = ttk.Label(right, wraplength=480, justify='left')
+        picture = ttk.Label(right, anchor='center')
+        name.pack(anchor='w'); details.pack(anchor='w', pady=(4, 8)); picture.pack(fill='both', expand=True)
+        catalog, visible = [], {}
+        shown = None
+
+        def select(_event=None):
+            nonlocal shown
+            selected = tree.selection()
+            item = visible.get(selected[0]) if selected else None
+            if item is not None and item is shown:
+                return
+            shown = item
+            picture.configure(image='', text=''); picture.image = None
+            if item is None:
+                name.configure(text='没有符合条件的记录')
+                details.configure(text='可清除筛选，或保存样本和框选后点击「刷新」。')
+                return
+            name.configure(text=item.title)
+            details.configure(text=item.detail)
+            try:
+                image = render(item)
+                if image is not None:
+                    photo = self._saved_preview_photo(image, window)
+                    picture.configure(image=photo); picture.image = photo
+                else:
+                    picture.configure(text='此项没有可显示的图片')
+            except (OSError, ValueError, Image.DecompressionBombError):
+                picture.configure(text='保存内容已损坏或找不到，其他条目仍可查看。')
+
+        def filter_rows(*_):
+            selected = tree.selection()
+            key = getattr(visible.get(selected[0]), 'key', None) if selected else None
+            children = tree.get_children()
+            if children: tree.delete(*children)
+            visible.clear()
+            tokens = search.get().casefold().split()
+            chosen = None
+            for item in catalog:
+                haystack = f'{item.group} {item.title} {item.detail}'.casefold()
+                if not all(token in haystack for token in tokens):
+                    continue
+                iid = tree.insert('', 'end', text=item.group, values=(item.title,))
+                visible[iid] = item
+                if item.key == key:
+                    chosen = iid
+            chosen = chosen or next(iter(visible), None)
+            if chosen:
+                tree.selection_set(chosen)
+                tree.see(chosen)
+            select()
+
+        def refresh():
+            catalog[:] = entries(DATA, ROOT)
+            filter_rows()
+
+        ttk.Button(toolbar, text='刷新', command=refresh).pack(side='left')
+        tree.bind('<<TreeviewSelect>>', select)
+        search.trace_add('write', filter_rows)
+        refresh()
+
     def show_detail(self, tree):
         selected = tree.selection()
         if len(selected) != 1:
@@ -2386,7 +4230,7 @@ class App:
                 ttk.Label(page, text=f'截图无法读取：{exc}').pack(pady=30)
 
     def resolve_error(self):
-        if self.running:
+        if self.foreground_task in ('comments', 'add'):
             messagebox.showinfo('提示', '请先暂停或等待当前任务完成。'); return
         accounts = self.error_list.selection()
         if not accounts:
@@ -2397,7 +4241,7 @@ class App:
         self.log(f'已人工确认 {len(accounts)} 个账号处理完成，详情可在处理历史中查看。')
 
     def correct_error(self):
-        if self.running:
+        if self.foreground_task in ('comments', 'add'):
             messagebox.showinfo('提示', '请先暂停或等待当前任务完成。'); return
         selected = self.error_list.selection()
         if len(selected) != 1:
@@ -2420,7 +4264,7 @@ class App:
             self.log(f'{original} 已修正为 {corrected}；新账号已加入待处理。')
 
     def resolve_uncertain(self, completed):
-        if self.running:
+        if self.foreground_task in ('comments', 'add'):
             messagebox.showinfo('提示', '请先暂停或等待当前任务完成。'); return
         accounts = self.uncertain_list.selection()
         if not accounts:
@@ -2452,6 +4296,35 @@ class App:
         self.logbox.delete('1.0', 'end')
         self.logbox.configure(state='disabled')
         self.log_preview_revision += 1
+
+    def append_log_preview(self, value):
+        text = self.logbox
+        root = DATA.resolve()
+        paths = re.compile(rf'{re.escape(str(root))}[\\/][^\r\n<>:"|?*]+?\.(?:jpe?g|png)(?=$|[\s；（），。！？;(),])',
+                           re.IGNORECASE)
+        start = text.index('end-1c')
+        text.configure(state='normal')
+        text.insert('end',value+'\n')
+        for match in paths.finditer(value):
+            try:
+                path = Path(match.group()).resolve()
+            except (OSError,RuntimeError,ValueError):
+                continue
+            if not path.is_relative_to(root) or not path.is_file():
+                continue
+            tag = f'log_image_{start}_{match.start()}'
+            text.tag_add(tag,f'{start}+{match.start()}c',f'{start}+{match.end()}c')
+            text.tag_configure(tag,foreground='#246fc1',underline=True)
+            def open_image(_event, image=path):
+                try:
+                    if image.is_file():
+                        os.startfile(str(image))
+                except OSError as exc:
+                    messagebox.showerror('无法打开诊断图',str(exc))
+                return 'break'
+            text.tag_bind(tag,'<Button-1>',open_image)
+        text.see('end')
+        text.configure(state='disabled')
 
     def choose(self, var):
         p = filedialog.askopenfilename(filetypes=[('程序', '*.exe'), ('所有文件', '*.*')])
@@ -2505,22 +4378,47 @@ class App:
             while True:
                 kind, value = self.events.get_nowait()
                 if kind == 'log':
-                    self.logbox.configure(state='normal'); self.logbox.insert('end', value+'\n'); self.logbox.see('end'); self.logbox.configure(state='disabled')
+                    self.append_log_preview(value)
                     self.status.set(value)
                 elif kind == 'ids':
                     self.ids.delete('1.0', 'end'); self.ids.insert('1.0', '\n'.join(value)); self.refresh_lists()
                 elif kind == 'result': self.refresh_lists(prune=True)
-                elif kind == 'tcp_connected':
+                elif kind in ('tcp_connected', 'wireless_target_changed'):
+                    if kind == 'wireless_target_changed':
+                        old, current = value
+                        if self.tcp_address.get().strip() in (old, current, ''):
+                            self.tcp_address.set(current)
+                        value = current
                     try:
                         self.tcp_box['values'] = remember_tcp_address(self.tcp_history_path, value)
                     except OSError as exc:
                         self.log('TCP 历史保存失败：' + str(exc))
+                elif kind == 'refresh_wol_pairing':
+                    self.refresh_wol_status()
                 elif kind == 'hdc_recovery':
                     self.hdc_recovery_button.pack(side='left', padx=(8, 0))
+                elif kind == 'farm_grid_outline': self.show_farm_grid_outline(*value)
+                elif kind == 'farm_grid_corners': self.show_farm_grid_corners(*value)
+                elif kind == 'farm_grid_preview': self.show_farm_grid_preview(*value)
                 elif kind == 'crop_picker': self.show_farm_crop_picker(*value)
                 elif kind == 'friend_crop_picker': self.show_friend_crop_picker(*value)
+                elif kind == 'friend_growth_picker': self.show_friend_growth_picker(*value)
                 elif kind == 'friend_region_picker': self.show_friend_region_picker(*value)
+                elif kind == 'high_planet_picker': self.show_high_planet_picker(*value)
+                elif kind == 'profile_regions_picker': self.show_profile_regions_picker(*value)
+                elif kind == 'profile_regions_saved':
+                    window, cleared = value
+                    self.log('已清除此设备的资料识别区域，恢复自动识别。' if cleared else '已保存此设备的资料识别区域，识别失败时仍会自动定位。')
+                    if window is not None and window.winfo_exists():
+                        window.destroy()
+                elif kind == 'manual_phone_prepare': self.show_manual_phone_prepare(*value)
+                elif kind == 'manual_phone_result':
+                    title, message = value
+                    self.log(f'{title}：{message}')
+                    if not self.close_when_done:
+                        messagebox.showinfo(title, message)
                 elif kind == 'garden_orders': self.garden_order_status.set(value)
+                elif kind == 'extreme_status': self.extreme_status.set(value)
                 elif kind == 'model_download_progress': self.model_download_status.set(value)
                 elif kind == 'model_download_done':
                     self.model_download_running = False
@@ -2565,6 +4463,9 @@ class App:
         except queue.Empty: pass
         self.refresh_task_buttons()
         self.refresh_wol_actions()
+        self.update_farm_icon_status()
+        if self.root.state() != 'withdrawn':
+            self.refresh_crop_previews()
         if self.monitor.running != self.monitor_target_entry.instate(['disabled']):
             self.monitor_target_entry.state(['disabled'] if self.monitor.running else ['!disabled'])
         self.after(150, self.pump)
@@ -2577,6 +4478,7 @@ class App:
         self.hdc_recovery_button.pack_forget()
         device = Device(self.hdc.get(), self.ocr.get(), self.tcp_address.get(),
                         on_connected=lambda address: self.events.put(('tcp_connected', address)), log=self.log)
+        self.preview_device = device
         self.running = True
         self.foreground_task = task
         self.stop.clear()
@@ -2600,8 +4502,43 @@ class App:
             return False
         return True
 
+    def sync_wol_connection(self, hdc, target, fingerprint, stop):
+        try:
+            original = sync_pairing_target(DATA, hdc, target, fingerprint, stop)
+            if original is not None:
+                remember_maturity_identity(DATA, original, fingerprint)
+                if original.target != target:
+                    self.log(f'电脑配对已同步同一台手机的 TCP 地址：{original.target} → {target}。')
+                self.events.put(('refresh_wol_pairing', None))
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+            self.log(f'电脑配对地址复核失败：{exc}。可在设备设置中重新配对。')
+
+    def record_wol_pairing_identity(self, hdc, target, stop):
+        if not target or not valid_tcp_address(target):
+            return
+        device = Device(hdc, None, log=self.log)
+        device.device = target
+        try:
+            fingerprint = device.device_fingerprint()
+        except (OSError, RuntimeError) as exc:
+            self.log(f'电脑配对已完成，设备指纹会在下次验证连接时补录：{exc}')
+            return
+        self.sync_wol_connection(hdc, target, fingerprint, stop)
+
     def report_connected(self, device, target):
         self.garden_alerts.bind(device.hdc, target, connection_restored=True)
+        try:
+            fingerprint = device.device_fingerprint()
+            key = App.manual_profile_connection_key(device)
+            if (key is not None and (not key[1] or target == key[1]) and isinstance(fingerprint, str)
+                    and re.fullmatch(r'[0-9a-fA-F]{64}', fingerprint)):
+                self._manual_profile_connection = (key, target, fingerprint, device.screen_size)
+            if device.address:
+                self.log(f'无线重连｜手动检查 {target}｜UDID 指纹 {fingerprint[:16]}')
+                self.sync_wol_connection(device.hdc, target, fingerprint, self.stop)
+        except (OSError, RuntimeError) as exc:
+            if device.address:
+                self.log(f'无线重连｜手动检查 {target}｜{exc}')
         width, height = device.screen_size
         self.log(f'手机已连接：{target}（{width}×{height} 竖屏）')
 
@@ -2610,7 +4547,38 @@ class App:
         return 'break'
 
     def check(self):
-        self.launch(lambda device: self.report_connected(device, device.connect()))
+        if self.garden_control is None:
+            return self.launch(lambda device: self.report_connected(device, device.connect()))
+
+        def work(device):
+            device.check_connection(device.device, timeout=device.manual_window.timeout(5))
+            width, height = device.screen_size
+            self.log(f'当前花园手机连接正常：{device.device}（{width}×{height}）。')
+        return self.launch_garden_tool('检查连接', work, seconds=5)
+
+    def reconnect_garden(self):
+        address = self.tcp_address.get().strip()
+        if address and not valid_tcp_address(address):
+            messagebox.showinfo('立即重连', 'TCP 地址格式应为主机:端口，端口范围为 1–65535。')
+            return
+        control = self.garden_control
+        if control is None or not control.request_wireless_reconnect(address):
+            messagebox.showinfo('立即重连', '请先让无线花园任务连接成功。未启动任务时可用「检查连接」。')
+            return
+        self.log(f'无线重连｜已请求立即重连｜{address or "当前地址和历史"}')
+
+    def delete_tcp_history(self):
+        address = self.tcp_address.get().strip()
+        if address not in load_tcp_history(self.tcp_history_path):
+            messagebox.showinfo('删除 TCP 历史', '请先从下拉列表选择要删除的地址。')
+            return
+        try:
+            self.tcp_box['values'] = forget_tcp_address(self.tcp_history_path, address)
+        except OSError as exc:
+            self.log(f'TCP 历史删除失败：{exc}')
+            messagebox.showerror('删除 TCP 历史', str(exc))
+            return
+        self.log(f'TCP 历史已删除：{address}，当前连接继续使用。')
 
     def recover_hdc(self):
         if self.running:
@@ -2626,36 +4594,82 @@ class App:
                 self.report_connected(device, recover(self.stop, self.log))
         self.launch(work)
 
+    PAGE_REDETECT_GUIDE = {
+        '星空寻友': ('star-search.jpg', '在手机上打开「星空寻友」，让页面标题和输入框右侧的图标可见。',
+                 '① 寻友标题。② 搜索或清除图标，用于定位输入框。'),
+        '我的花园': ('own-garden.jpg', '打开自己的花园并关闭弹层，让花圃下沿完整可见。',
+                 '① 花圃下沿，用于定位地块。换装饰后可在网格预览中核对地块编号。作物栏图标用相机按钮重录。'),
+        '花园订单': ('garden-orders.jpg', '在自己的花园打开「花园订单」面板，等待动画结束。',
+                 '① 订单标题。② 关闭按钮。软件用这两处定位 ③ 订单列表。'),
+        '好友花园': ('friend-garden.jpg', '打开一位好友的花园，关闭剪刀弹层，保留右下「回家」和底部好友栏。',
+                 '① 回家按钮。② 好友栏。③ 普通模式的小剪刀搜索示例。要调整快速模式的搜索区，使用「好友采集 → 框选识别范围」。'),
+        '好友列表': ('friend-list.jpg', '在手机上打开好友列表，让面板的「好友列表」标题清晰可见。',
+                 '① 好友列表标题。软件据此定位列表面板。'),
+        '抖音评论或消息': ('douyin-comments.jpg', '打开抖音的评论面板或消息列表，让可滚动的列表可见。',
+                    '① 评论面板标题。② 可滚动区域示例。软件通过控件树确认列表，有多个候选时会用评论数标题辅助判断。'),
+    }
+
+    def show_page_redetect_guide(self):
+        window = self.dialog_window('重新识别页面位置 · 图文说明')
+        panel = ttk.Frame(window, padding=12)
+        panel.pack(fill='both', expand=True)
+        ttk.Label(panel, text='暂停当前任务，在手机打开对应页面，再从「重新识别页面位置」选择同名菜单项。',
+                  wraplength=600).pack(anchor='w')
+        page = ttk.Combobox(panel, values=tuple(self.PAGE_REDETECT_GUIDE), state='readonly', width=20)
+        page.current(0)
+        page.pack(anchor='w', pady=8)
+        preview = ttk.Label(panel, anchor='center')
+        preview.pack(fill='both', expand=True, pady=8)
+        detail = ttk.Label(panel, wraplength=600, justify='left')
+        detail.pack(fill='x', pady=(0, 8))
+        ttk.Button(panel, text='关闭', command=window.destroy).pack(anchor='e')
+
+        def render(_event=None):
+            filename, step, legend = self.PAGE_REDETECT_GUIDE[page.get()]
+            detail.configure(text=step + '\n' + legend)
+            try:
+                with Image.open(ROOT / 'assets' / 'page_redetect' / filename) as image:
+                    photo = ImageTk.PhotoImage(image, master=window)
+            except OSError:
+                preview.image = None
+                preview.configure(image='', text='示例图片无法读取')
+                return
+            preview.image = photo
+            preview.configure(image=photo, text='')
+
+        page.bind('<<ComboboxSelected>>', render)
+        render()
+
     def redetect_page(self, page):
+        if page == '我的花园':
+            return self.redetect_farm_grid(title='重新识别页面位置 · 我的花园')
+
         def work(device):
-            with FarmRunLock(DATA):
-                device.connect()
-                width, height = device.screen_size
-                self.log(f'{page}（{width}×{height}）：正在重新识别页面位置。')
-                image = device.screenshot('page_redetect')
-                if page == '星空寻友':
-                    device.locate_friend_search(image, force=True)
-                elif page == '我的花园':
-                    vision = FarmVision(ROOT / 'assets' / 'farm', device.page_positions('farm'))
-                    vision.board_position(image, force=True)
-                elif page == '花园订单':
-                    from garden_orders import OrderVision
-                    vision = OrderVision(ROOT / 'assets' / 'orders')
-                    frame = vision.frame(image)
-                    layout = vision.panel_layout(frame)
-                    if layout is None:
-                        raise FarmStopped('请在手机上打开花园订单面板，再重新识别。')
-                    device.page_positions('garden_orders').save(panel=layout.title, close=layout.close)
-                elif page == '抖音评论或消息':
-                    device.comment_region(image, force=True)
-                else:
-                    from friend_harvest import FriendHarvester
-                    from types import SimpleNamespace
-                    runner = SimpleNamespace(device=device, vision=SimpleNamespace(assets=ROOT / 'assets' / 'farm'))
-                    harvester = FriendHarvester(runner)
-                    harvester.redetect(image, 'return_home' if page == '好友花园' else 'list_title')
-                self.log(f'{page}（{width}×{height}）：已重新识别并保存页面位置。')
-        self.launch(work)
+            width, height = device.screen_size
+            self.log(f'{page}（{width}×{height}）：正在重新识别页面位置。')
+            image = device.screenshot('page_redetect')
+            if page == '星空寻友':
+                device.locate_friend_search(image, force=True)
+            elif page == '花园订单':
+                from garden_orders import OrderVision
+                vision = OrderVision(ROOT / 'assets' / 'orders')
+                frame = vision.frame(image)
+                layout = vision.panel_layout(frame)
+                if layout is None:
+                    raise FarmStopped('请在手机上打开花园订单面板，再重新识别。')
+                device.page_positions('garden_orders').save(panel=layout.title, close=layout.close)
+            elif page == '抖音评论或消息':
+                device.comment_region(image, force=True)
+            else:
+                from friend_harvest import FriendHarvester
+                from types import SimpleNamespace
+                runner = SimpleNamespace(device=device, data=DATA, log=self.log,
+                                         vision=SimpleNamespace(assets=ROOT / 'assets' / 'farm'))
+                harvester = FriendHarvester(runner)
+                harvester.redetect(image, 'return_home' if page == '好友花园' else 'list_title')
+            self.log(f'{page}（{width}×{height}）：已重新识别并保存页面位置。')
+        self.launch_garden_tool(f'重新识别页面位置 · {page}', work, prepare=self.PAGE_REDETECT_GUIDE[page][1],
+                                return_from=page, seconds=18)
 
     def build_classic_wol_tab(self):
         panel = ttk.Frame(self.tabs, padding=12)
@@ -2901,6 +4915,7 @@ class App:
                 updates.put(('connecting', None))
                 pair_phone_with_qr(DATA, active_hdc, active_target, stop,
                                    lambda payload, expires: updates.put(('qr', (qr_image(payload), expires))))
+                self.record_wol_pairing_identity(active_hdc, active_target, stop)
                 self.log('WOL 备用推送扫码配对成功。')
                 if self.wol_public is not None and self.garden_alerts.sender is None:
                     updates.put(('registering', None))
@@ -2992,6 +5007,7 @@ class App:
                 elif not active_target or (target and active_target != target):
                     raise PhoneUnavailable('当前花园任务的手机与所选手机不一致，请核对连接目标。')
                 pair_phone(DATA, active_hdc, active_target, key.strip(), stop)
+                self.record_wol_pairing_identity(active_hdc, active_target, stop)
                 self.log('WOL 备用推送配对成功。')
                 self.connect_public_subscription_after_pairing(active_hdc, active_target, stop)
             except InterruptedError:
@@ -3033,18 +5049,19 @@ class App:
             historical = set()
             saved_sources = set()
             previous = None
+            previous_list = None
             for page in range(1, 31):
                 if self.stop.is_set(): break
                 im = d.screenshot('comments_%02d' % page)
-                # Ignore the clock and bottom gesture bar only for motion comparison.
-                # OCR itself runs on the entire screen, including video and message text.
-                box = d.comment_region(im)
+                view = d.douyin_list(im, previous=previous_list)
+                previous_list = view
+                box = view.box
                 region = im.crop(box)
                 if (previous is not None and previous.size == region.size and
                         sum(ImageStat.Stat(ImageChops.difference(previous, region)).mean)/3 < 1.5):
                     self.log('评论区已停止滚动，采集结束。'); break
                 previous = region.copy()
-                text = d.recognize(im, 'comment_ocr', 'chi_sim+eng', '6')
+                text = d.recognize(region, 'comment_ocr', 'chi_sim+eng', '6')
                 for account in re.findall(r'(?<!\d)\d{10}(?!\d)', text):
                     if should_skip(history.get(account)): historical.add(account)
                     else:
@@ -3057,7 +5074,7 @@ class App:
                 self.log(f'第 {page} 屏：待处理 {len(found)} 个，跳过历史 {len(historical)} 个，请核对。')
                 if self.stop.is_set(): break
                 d.swipe(box); time.sleep(1.2)
-            self.log(f'采集结束：待处理 {len(found)} 个，跳过历史 {len(historical)} 个；请核对整屏识别结果。')
+            self.log(f'采集结束：待处理 {len(found)} 个，跳过历史 {len(historical)} 个；请核对列表识别结果。')
         self.launch(work, task='comments')
 
     def start_add(self):
@@ -3093,16 +5110,21 @@ def self_test(output_path, *, check_desktop=True):
         report['ground_edge_template'] = list(vision.ground_edge.shape[:2])
         if vision.ground_edge_mask.shape != vision.ground_edge.shape[:2]:
             raise RuntimeError('地块边界模板与遮罩尺寸不一致')
-        from friend_harvest import BOARD_RIMS, FriendHarvester, SIZE
+        from friend_harvest import BOARD_RIMS, WIDE_BOARD_RIMS, FriendHarvester, SIZE
         from types import SimpleNamespace
         friend = FriendHarvester(SimpleNamespace(vision=SimpleNamespace(assets=ROOT / 'assets' / 'farm')))
         report['friend_templates'] = sorted(friend.templates)
-        friend.board_offset(np.zeros((SIZE[1], SIZE[0], 3), dtype=np.uint8))
-        if [rim.shape for rim in friend.board_rims] != [(b - t, r - l) for l, t, r, b in BOARD_RIMS]:
-            raise RuntimeError('好友花圃边缘模板尺寸不匹配。')
-        for filename in ('friend-recognition-regions.png', 'friend-recognition-fast.png'):
+        for wide, boxes in ((False, BOARD_RIMS), (True, WIDE_BOARD_RIMS)):
+            friend.board_offset(np.zeros((SIZE[1], SIZE[0], 3), dtype=np.uint8), wide=wide)
+            if [rim.shape for rim in friend.rim_templates[wide]] != [(b - t, r - l) for l, t, r, b in boxes]:
+                raise RuntimeError('好友花圃边缘模板尺寸不匹配。')
+        for filename in ('friend-recognition-regions.png', 'friend-recognition-fast.png',
+                         'friend-crop-selection-example.png'):
             with Image.open(ROOT / 'docs' / filename) as comparison:
                 comparison.verify()
+        for filename, _, _ in App.PAGE_REDETECT_GUIDE.values():
+            with Image.open(ROOT / 'assets' / 'page_redetect' / filename) as example:
+                example.verify()
         d = Device(str(BUNDLED_HDC), str(BUNDLED_OCR))
         report['hdc'] = d.command('-v')
         if getattr(sys, 'frozen', False):
@@ -3155,6 +5177,7 @@ def scheduled_main():
         except OSError as exc:
             log('TCP 历史保存失败：' + str(exc))
     def make_runner(job):
+        assert_no_extreme_pending(DATA)
         alerts.bind(job['hdc'], job.get('expected_device') or job.get('address', ''))
         saved_crop = job.get('crop')
         crop = canonical_crop_name(saved_crop)
@@ -3193,6 +5216,7 @@ def scheduled_main():
                            auto_open=True, device_batch=bool(job.get('device_batch', False)),
                            grid_model_beta=bool(job.get('grid_model_beta', False)),
                            local_seedbar_model=job.get('local_seedbar_model') is True,
+                           settings_provider=lambda: local_model_logging_preference(DATA),
                            slow_mode=bool(job.get('slow_mode', False)),
                            seedbar_scroll_speed=seedbar_scroll_speed,
                            overlay_when_star_closed=bool(job.get('overlay_when_star_closed', False)))
@@ -3226,13 +5250,13 @@ def reminder_test_prefix(kind):
     return '【锁屏暂停推送测试】' if kind == LOCK_PAUSE_REMINDER else '【外出推送测试】'
 
 
-def harvest_reminder_main(*, test=False, kind=HARVEST_REMINDER):
+def harvest_reminder_main(*, test=False, kind=HARVEST_REMINDER, automatic=False):
     audit = AuditLog(DATA / 'logs')
     def log(message):
         try: audit.write((reminder_test_prefix(kind) if test else '') + message)
         except OSError: pass
     try:
-        return execute_harvest_reminder(DATA, log, test=test, kind=kind)
+        return execute_harvest_reminder(DATA, log, test=test, kind=kind, automatic=automatic)
     finally:
         audit.close()
 
@@ -3243,6 +5267,8 @@ if __name__ == '__main__':
         sys.exit(0 if scheduled_main() else 1)
     if len(sys.argv) == 2 and sys.argv[1] in ('--harvest-reminder', '--harvest-reminder-test'):
         sys.exit(0 if harvest_reminder_main(test=sys.argv[1] == '--harvest-reminder-test') else 1)
+    if len(sys.argv) == 2 and sys.argv[1] == '--auto-harvest-reminder':
+        sys.exit(0 if harvest_reminder_main(automatic=True) else 1)
     if len(sys.argv) == 2 and sys.argv[1] == '--lock-pause-push-test':
         sys.exit(0 if harvest_reminder_main(test=True, kind=LOCK_PAUSE_REMINDER) else 1)
     from desktop_session import DesktopSession, desktop_crash_log, prepare_windows_dpi

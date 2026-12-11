@@ -4,7 +4,7 @@ import unittest
 from datetime import datetime
 from unittest.mock import MagicMock, Mock, call, patch
 
-from garden_control import (GardenControl, GardenCoordinator, close_star_after_planting,
+from garden_control import (GardenControl, GardenCoordinator, ManualPhoneRequest, close_star_after_planting,
                             farm_check_message, run_scheduled_with_recovery)
 from farm import (FarmBatchConflict, FarmDeviceLocked, FarmForegroundUnavailable, FarmNeedsReview, FarmRunner,
                   PostBatchGardenUnavailable, parse_crop_countdown, runner_next_check_seconds)
@@ -52,6 +52,7 @@ class GardenControlTests(unittest.TestCase):
 
         farm.run_cycle.side_effect = crop_cycle
         friend = MagicMock()
+        friend.run.return_value = False
         worker = GardenCoordinator(device, control, lambda *args: farm, MagicMock(), MagicMock())
         with patch('garden_control.time.monotonic', side_effect=lambda: clock[0]), patch(
                 'friend_harvest.FriendHarvester', return_value=friend):
@@ -205,10 +206,11 @@ class GardenControlTests(unittest.TestCase):
             worker.defer_recovery('种植', FarmNeedsReview('点击响应无法确认'))
             now.return_value = 310
             self.assertFalse(worker.retry_ready('种植', control.farm_enabled))
+            self.assertGreater(worker.retries['种植'][0], 310)
         device.reconnect_expected.assert_called_once_with('phone')
         device.command.assert_not_called()
         device.start_star_service.assert_not_called()
-        self.assertFalse(control.farm_enabled.is_set())
+        self.assertTrue(control.farm_enabled.is_set())
 
     def test_locked_ability_start_bypasses_desktop_fallback_and_recovery(self):
         from app import Device
@@ -267,7 +269,7 @@ class GardenControlTests(unittest.TestCase):
         self.assertFalse(control.farm_enabled.is_set())
         self.assertNotIn('2/3', '\n'.join(messages))
 
-    def test_batch_conflict_pauses_without_scheduling_a_restart(self):
+    def test_batch_conflict_keeps_farm_enabled_without_scheduling_a_restart(self):
         control = GardenControl(threading.Event())
         control.start_farm({'auto_recover': True})
         control.start_friends()
@@ -275,9 +277,9 @@ class GardenControlTests(unittest.TestCase):
         alerts = Mock()
         coordinator = GardenCoordinator(device, control, Mock(), Mock(), Mock(), alerts)
         coordinator.defer_recovery('种植', FarmBatchConflict('旧收获与当前地块不一致。'))
-        self.assertFalse(control.farm_enabled.is_set())
+        self.assertTrue(control.farm_enabled.is_set())
         self.assertTrue(control.friend_enabled.is_set())
-        self.assertNotIn('种植', coordinator.retries)
+        self.assertLess(coordinator.retries['种植'][0], float('inf'))
         device.start_star_service.assert_not_called()
         self.assertIn('按当前花园状态继续', alerts.warn.call_args.args[1])
 
@@ -344,15 +346,17 @@ class GardenControlTests(unittest.TestCase):
         self.assertEqual(events[:3], ['stop', ('overlay', False), 'open'])
         checker.prepare_garden.assert_called_once()
 
-    def test_close_option_rejects_concurrent_friend_work(self):
-        control = GardenControl(threading.Event())
-        control.start_friends()
-        with self.assertRaisesRegex(RuntimeError, '好友采集'):
-            control.start_farm({'close_star_after_planting': True})
-        control.pause_friends()
-        control.start_farm({'close_star_after_planting': True})
-        with self.assertRaisesRegex(RuntimeError, '暂停种植'):
-            control.start_friends()
+    def test_close_option_allows_concurrent_friend_work_in_either_start_order(self):
+        for friends_first in (False, True):
+            with self.subTest(friends_first=friends_first):
+                control = GardenControl(threading.Event())
+                if friends_first:
+                    control.start_friends()
+                control.start_farm({'close_star_after_planting': True})
+                if not friends_first:
+                    control.start_friends()
+                self.assertTrue(control.farm_enabled.is_set())
+                self.assertTrue(control.friend_enabled.is_set())
 
     def test_close_only_after_confirmed_planting(self):
         for planted, retry, expected in [(3, False, 1), (0, False, 0), (3, True, 0)]:
@@ -410,8 +414,9 @@ class GardenControlTests(unittest.TestCase):
             coordinator.run()
 
         runner.run_cycle.assert_called_once()
-        runner.prepare_garden.assert_called_once()
-        self.assertEqual(orders.step.call_args.args, (runner.prepare_garden.return_value, 99))
+        runner.prepare_garden.assert_not_called()
+        runner.prepare_order_garden.assert_called_once()
+        self.assertEqual(orders.step.call_args.args, (runner.prepare_order_garden.return_value, 99))
         self.assertEqual(coordinator.farm_due, 500)
         coordinator.log.assert_any_call('种植将在 400.00 秒后（09:06:40）再次检查，订单按独立倒计时检查。')
         self.assertEqual([entry.args for entry in device.command.call_args_list],
@@ -438,6 +443,199 @@ class GardenControlTests(unittest.TestCase):
                 if expect_close:
                     self.assertEqual(coordinator.log.call_args_list[0],
                                      call('下次花园检查 20:27:21（还有 61 秒），准备关闭鸿蒙星空。'))
+
+    def test_friend_refresh_can_reopen_before_orders_or_crops(self):
+        control = GardenControl(threading.Event())
+        control.start_farm({'close_star_after_planting': True, 'friend_harvest': True,
+                            'friend_refresh_interval_seconds': 75})
+        farm = MagicMock(retry_soon=False, last_image=object(), last_capture_started=99)
+        farm.run_cycle.return_value = (0, 1)
+        orders = MagicMock(due=0)
+        friend = MagicMock()
+        device = MagicMock()
+        events = []
+        device.command.side_effect = lambda *args: events.append('close')
+        friend.prepare_garden.side_effect = lambda: events.append('open')
+        helper = MagicMock()
+        clock = [100]
+
+        def read_orders(*args, **kwargs):
+            orders.due = 300
+            return True
+
+        def run_friends(*args, **kwargs):
+            events.append(('friends', clock[0]))
+            if clock[0] == 175:
+                control.stop_all.set()
+            return False
+
+        def wait(_seconds):
+            clock[0] = 175 if clock[0] == 100 else 999
+            if clock[0] == 999:
+                control.stop_all.set()
+
+        orders.step.side_effect = read_orders
+        helper.run.side_effect = run_friends
+        control.wait = wait
+        coordinator = GardenCoordinator(device, control, lambda *a: farm, lambda: friend, MagicMock(),
+                                        make_orders=lambda: orders)
+        with patch('garden_control.time.monotonic', side_effect=lambda: clock[0]), \
+             patch('garden_control.runner_next_check_seconds', return_value=400), \
+             patch('friend_harvest.FriendHarvester', return_value=helper):
+            coordinator.run()
+        self.assertEqual(events, [('friends', 100), 'close', 'open', ('friends', 175)])
+        self.assertEqual(coordinator.friend_due, 250)
+        self.assertEqual(coordinator.farm_due, 500)
+        self.assertEqual(orders.due, 300)
+
+    def test_close_waits_if_friends_are_due_within_a_minute(self):
+        control = GardenControl(threading.Event())
+        control.start_farm({'close_star_after_planting': True, 'friend_harvest': True})
+        device = MagicMock()
+        coordinator = GardenCoordinator(device, control, MagicMock(), None, MagicMock())
+        coordinator.set_farm()
+        coordinator.farm_due = 500
+        with patch('garden_control.time.monotonic', return_value=100):
+            coordinator.friend_due = 160
+            coordinator.close_star_if_idle()
+            device.command.assert_not_called()
+            coordinator.friend_due = 161
+            coordinator.close_star_if_idle()
+            device.command.assert_called_once()
+
+    def manual_phone_fixture(self, *, farm_due=400, order_due=200):
+        control = GardenControl(threading.Event())
+        control.start_farm({'close_star_after_planting': True, 'friend_harvest': True})
+        phone = MagicMock(device='phone', screen_size=(1260, 2844))
+        coordinator = GardenCoordinator(phone, control, MagicMock(), None, MagicMock())
+        coordinator.set_farm()
+        coordinator.farm_due = farm_due
+        coordinator.orders = MagicMock(due=order_due)
+        return control, coordinator, phone
+
+    def test_manual_phone_runs_in_wait_and_refreshes_locations_without_resetting_timers(self):
+        control, coordinator, phone = self.manual_phone_fixture()
+        calls = []
+        phone.reload_page_positions.side_effect = lambda: calls.append('refresh') or set()
+
+        def prepare(request, deadline):
+            self.assertEqual(deadline, 125)
+            coordinator.close_star_if_idle()
+            phone.command.assert_not_called()
+            calls.append('prepare')
+            request.answer(True)
+
+        def work(device, deadline):
+            self.assertIs(device, phone)
+            self.assertEqual(deadline, 112)
+            calls.append('work')
+            control.position_refresh_requested.set()
+
+        def friend_run(*args, **kwargs):
+            calls.append('friends')
+            control.stop_all.set()
+            return False
+
+        report = MagicMock()
+        with patch('garden_control.time.monotonic', return_value=100), patch(
+                'friend_harvest.FriendHarvester') as harvester:
+            request = ManualPhoneRequest(work, report, 12, prepare)
+            harvester.return_value.run.side_effect = friend_run
+            coordinator.make_friend = MagicMock()
+            with patch.object(coordinator, 'service_orders', side_effect=[None, None]):
+                original_finish = control.finish_if_idle
+
+                def enqueue_on_first_iteration():
+                    if not calls:
+                        self.assertTrue(control.request_manual_phone(request))
+                        self.assertFalse(control.request_manual_phone(request))
+                    return original_finish()
+
+                control.finish_if_idle = enqueue_on_first_iteration
+                coordinator.run()
+        self.assertEqual(calls, ['prepare', 'work', 'refresh', 'friends'])
+        self.assertEqual((coordinator.farm_due, coordinator.orders.due), (400, 200))
+        report.assert_not_called()
+
+    def test_manual_phone_reports_upcoming_order_without_asking_user_to_navigate(self):
+        control, coordinator, phone = self.manual_phone_fixture(order_due=116)
+        control.manual_phone_device = phone
+        with patch('garden_control.time.monotonic', return_value=100):
+            request = ManualPhoneRequest(MagicMock(), MagicMock(), 12, MagicMock())
+            self.assertTrue(control.request_manual_phone(request))
+            self.assertTrue(coordinator.service_manual_phone())
+        request.prepare.assert_not_called()
+        request.work.assert_not_called()
+        request.report.assert_called_once_with('订单将在 16 秒内检查，请在检查结束后重试。')
+        self.assertIsNone(control.manual_phone_request)
+
+    def test_manual_phone_preparation_timeout_releases_the_slot(self):
+        control, coordinator, phone = self.manual_phone_fixture()
+        control.manual_phone_device = phone
+        clock = [100]
+        control.wait = lambda _: clock.__setitem__(0, 126)
+        with patch('garden_control.time.monotonic', side_effect=lambda: clock[0]):
+            request = ManualPhoneRequest(MagicMock(), MagicMock(), 12, MagicMock(), MagicMock())
+            self.assertTrue(control.request_manual_phone(request))
+            self.assertTrue(coordinator.service_manual_phone())
+        request.work.assert_not_called()
+        request.restore.assert_called_once_with(phone, 134)
+        request.report.assert_called_once()
+        self.assertTrue(request.ready.is_set())
+        self.assertFalse(request.confirmed)
+        self.assertIsNone(control.manual_phone_request)
+
+    def test_manual_phone_pumps_order_request_before_started_work(self):
+        control, coordinator, phone = self.manual_phone_fixture()
+        control.manual_phone_device = phone
+
+        def prepare(request, deadline):
+            self.assertTrue(control.request_order_count())
+            request.answer(True)
+
+        with patch('garden_control.time.monotonic', return_value=100):
+            request = ManualPhoneRequest(MagicMock(), MagicMock(), 12, prepare)
+            self.assertTrue(control.request_manual_phone(request))
+            self.assertTrue(coordinator.service_manual_phone())
+        request.work.assert_not_called()
+        self.assertTrue(control.take_order_count_request())
+
+    def test_app_uses_the_active_phone_for_queued_operations(self):
+        from app import App
+        from queue import Queue
+        from types import SimpleNamespace
+
+        control, coordinator, phone = self.manual_phone_fixture()
+        control.manual_phone_device = phone
+        phone.hdc, phone.ocr = 'selected-hdc', 'selected-ocr'
+        work = MagicMock()
+        app = SimpleNamespace(garden_control=control, stop=control.stop_all, events=Queue(),
+                              launch=MagicMock(), log=MagicMock())
+        with patch('garden_control.time.monotonic', return_value=100):
+            self.assertTrue(App.launch_garden_tool(app, '检查连接', work, seconds=5))
+            self.assertTrue(coordinator.service_manual_phone())
+        pinned = work.call_args.args[0]
+        self.assertEqual((pinned.hdc, pinned.device, pinned.screen_size), (phone.hdc, phone.device, phone.screen_size))
+        self.assertEqual(pinned.manual_window.deadline, 105)
+        app.launch.assert_not_called()
+        phone.connect.assert_not_called()
+
+    def test_app_snapshot_save_does_not_reacquire_the_phone_lock(self):
+        from app import App, FarmStopped
+        from types import SimpleNamespace
+
+        control, _, phone = self.manual_phone_fixture()
+        control.manual_phone_device = phone
+        app = SimpleNamespace(garden_control=control)
+        with patch('app.FarmRunLock') as lock:
+            source = (phone.device, phone.screen_size)
+            with App.save_garden_selection(app, source):
+                self.assertFalse(control.position_refresh_requested.is_set())
+            self.assertTrue(control.position_refresh_requested.is_set())
+            with self.assertRaisesRegex(FarmStopped, '设备或画面尺寸已变化'):
+                with App.save_garden_selection(app, ('other-phone', phone.screen_size)):
+                    self.fail('must not write a mismatched capture')
+            lock.assert_not_called()
 
     def test_wol_pairing_runs_while_waiting_without_resetting_garden_deadlines(self):
         control = GardenControl(threading.Event())
@@ -582,8 +780,9 @@ class GardenControlTests(unittest.TestCase):
     def test_no_targets_waits_two_minutes_without_stopping_crop(self):
         control = GardenControl(threading.Event()); control.start_friends()
         helper = MagicMock()
+        helper.run.return_value = False
         coordinator = GardenCoordinator(MagicMock(), control, lambda *a: None, lambda: MagicMock(), lambda msg: None)
-        coordinator.log = lambda msg: control.stop_all.set() if '2 分钟后重查' in msg else None
+        coordinator.log = lambda msg: control.stop_all.set() if '120 秒后刷新' in msg else None
         before = time.monotonic()
         with patch('friend_harvest.FriendHarvester', return_value=helper): coordinator.run()
         self.assertGreaterEqual(coordinator.friend_due, before + 119)
@@ -600,7 +799,7 @@ class GardenControlTests(unittest.TestCase):
             day[0] = '2026-12-07'
         control.wait = wait
         coordinator = GardenCoordinator(MagicMock(), control, lambda *a: None, lambda: MagicMock(),
-                                        lambda message: control.stop_all.set() if '2 分钟后重查' in message else None)
+                                        lambda message: control.stop_all.set() if '120 秒后刷新' in message else None)
         with patch('friend_harvest.FriendHarvester', return_value=helper), \
              patch('friend_harvest.game_day', side_effect=lambda: day[0]):
             coordinator.run()

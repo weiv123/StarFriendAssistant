@@ -1,23 +1,122 @@
 """The Qt view of the existing App controller and its shared Tk view state."""
 import os
 import re
+import sys
+import time
+from pathlib import Path
+from queue import Empty, SimpleQueue
+from threading import Thread
 
-from PySide6.QtCore import QEvent, QPoint, QSignalBlocker, Qt
-from PySide6.QtGui import QFont, QKeySequence, QShortcut, QTextCursor
+from PySide6.QtCore import QEvent, QPoint, QSignalBlocker, Qt, QTimer, QUrl
+from PySide6.QtGui import QFont, QKeySequence, QPixmap, QShortcut, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
-    QButtonGroup, QCheckBox, QFrame, QGridLayout, QHeaderView, QLineEdit,
-    QMainWindow, QMenu, QPlainTextEdit, QScrollArea, QStackedWidget,
+    QApplication, QBoxLayout, QButtonGroup, QCheckBox, QDialog, QFrame, QGridLayout, QHeaderView, QLineEdit,
+    QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QScrollArea, QStackedWidget,
     QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
-from crops import CHOICES, FRIEND_CROP_CHOICES
+from crops import CHOICES
 from desktop_style import Dropdown, TooltipButton, glyph, icon, row, rule, text
+from desktop_support import PUBLIC_UI_SECONDS, SupportRoll, load_public_supporters, supporter_entries
 from version import __version__
 
 
+SUPPORT_CODES = (
+    ('微信赞赏码', '微信赞赏码PixPin_2026-12-02_10-44-44.png'),
+    ('支付宝收款码', '支付宝PixPin_2026-12-02_10-45-29.png'),
+)
+def support_docs_dir():
+    root = Path(sys.executable).resolve().parent if getattr(sys, 'frozen', False) else Path(__file__).resolve().parent
+    return root / 'docs'
+
+
+class LogPreview(QPlainTextEdit):
+    def __init__(self, directory):
+        super().__init__()
+        self.setReadOnly(True)
+        self.viewport().setMouseTracking(True)
+        self.directory = Path(directory).resolve()
+        self.image_paths = re.compile(
+            rf'{re.escape(str(self.directory))}[\\/][^\r\n<>:"|?*]+?\.(?:jpe?g|png)(?=$|[\s；（），。！？;(),])',
+            re.IGNORECASE,
+        )
+        self.pressed_link = None
+
+    def append_log(self, text):
+        cursor = QTextCursor(self.document())
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        plain = QTextCharFormat()
+        link = QTextCharFormat()
+        link.setAnchor(True)
+        link.setFontUnderline(True)
+        link.setForeground(self.palette().link())
+        end = 0
+        for match in self.image_paths.finditer(text):
+            cursor.insertText(text[end:match.start()], plain)
+            path = match.group()
+            link.setAnchorHref(QUrl.fromLocalFile(path).toString())
+            cursor.insertText(path, link)
+            end = match.end()
+        cursor.insertText(text[end:], plain)
+
+    def mousePressEvent(self, event):
+        self.pressed_link = None
+        if event.button() == Qt.MouseButton.LeftButton and event.modifiers() == Qt.KeyboardModifier.NoModifier:
+            position = event.position().toPoint()
+            if href := self.anchorAt(position):
+                self.pressed_link = (position, href)
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        position = event.position().toPoint()
+        self.viewport().setCursor(Qt.CursorShape.PointingHandCursor if self.anchorAt(position)
+                                  else Qt.CursorShape.IBeamCursor)
+        if self.pressed_link and (position - self.pressed_link[0]).manhattanLength() >= QApplication.startDragDistance():
+            self.pressed_link = None
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        pressed = self.pressed_link
+        self.pressed_link = None
+        super().mouseReleaseEvent(event)
+        if (pressed and event.button() == Qt.MouseButton.LeftButton and
+                event.modifiers() == Qt.KeyboardModifier.NoModifier and not self.textCursor().hasSelection()):
+            position = event.position().toPoint()
+            if ((position - pressed[0]).manhattanLength() < QApplication.startDragDistance() and
+                    self.anchorAt(position) == pressed[1]):
+                self.open_image(pressed[1])
+
+    def open_image(self, href):
+        url = QUrl(href)
+        if not url.isLocalFile():
+            return
+        try:
+            path = Path(url.toLocalFile()).resolve(strict=True)
+            if not path.is_relative_to(self.directory) or path.suffix.lower() not in ('.jpg', '.jpeg', '.png'):
+                return
+            if not path.is_file():
+                raise FileNotFoundError(path)
+            os.startfile(str(path))
+        except FileNotFoundError:
+            QMessageBox.warning(self, '无法打开日志图片', '图片文件已找不到，可能已被移动或删除。')
+        except OSError as exc:
+            QMessageBox.warning(self, '无法打开日志图片', str(exc))
+
+
 class DesktopWindow(QMainWindow):
-    PAGES = ('好友添加', '自动种植', '好友采集', '抖音 / WOL', '通知与推送', '设备与设置', '运行日志')
-    SYMBOLS = ('user', 'plant', 'people', 'window', 'bell', 'settings', 'log')
+    PAGES = ('好友添加', '自动种植', '极限种植', '好友采集', '抖音 / WOL', '通知与推送', '设备与设置', '运行日志', '支持作者')
+    SYMBOLS = ('user', 'plant', 'plant', 'people', 'window', 'bell', 'settings', 'log', 'heart')
+    SUMMARIES = (
+        '管理待处理账号、失败重试和处理历史。',
+        '设置收获与播种循环，查看订单和 Windows 定时任务。',
+        '仅绑定本机的独立极速实验流程，查看真实耗时。',
+        '选择采集作物，设置识别方式和刷新频率。',
+        '查看前台应用和手机悬浮窗的实时状态。',
+        '管理手机配对、推送订阅和外出收获提醒。',
+        '检查连接、重新识别页面位置，设置本机工具。',
+        '查看任务记录，点击日志中的图片路径打开诊断图。',
+        '如果助手帮上了忙，欢迎用你喜欢的方式支持这个开源项目。',
+    )
 
     def __init__(self, controller, session):
         super().__init__()
@@ -27,6 +126,7 @@ class DesktopWindow(QMainWindow):
         self.trees = []
         self.list_revision = None
         self.nav = []
+        self.page_intros = []
         self.setWindowTitle(f'星空好友助手 v{__version__}')
         self.setWindowIcon(icon('star', '#146c66'))
         self.resize(1160, 760)
@@ -43,16 +143,19 @@ class DesktopWindow(QMainWindow):
         content.addWidget(self.topbar())
         self.stack = QStackedWidget()
         content.addWidget(self.stack, 1)
-        for build in (self.friends, self.farm, self.harvest, self.monitor, self.notifications, self.devices, self.logs):
+        for build in (self.friends, self.farm, self.extreme, self.harvest, self.monitor, self.notifications, self.devices, self.logs,
+                      self.support):
             scroll = QScrollArea()
             scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QFrame.Shape.NoFrame)
             scroll.setWidget(build())
             self.stack.addWidget(scroll)
         footer = QFrame(objectName='footer')
-        footer.setMinimumHeight(36)
+        footer.setMinimumHeight(40)
         foot = row()
         foot.setContentsMargins(28, 6, 28, 6)
         footer.setLayout(foot)
+        foot.addWidget(text('运行动态', 'footerTitle'), 0, Qt.AlignmentFlag.AlignTop)
         self.activity = text('', 'muted')
         self.activity.setWordWrap(True)
         self.activity.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -84,8 +187,17 @@ class DesktopWindow(QMainWindow):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        direction = self.page_intro_direction(event.size().width())
+        for layout in self.page_intros:
+            if layout.direction() != direction:
+                layout.setDirection(direction)
         if hasattr(self, 'bubble'):
             self.bubble.hide()
+
+    @staticmethod
+    def page_intro_direction(width):
+        return (QBoxLayout.Direction.TopToBottom if width < 1080
+                else QBoxLayout.Direction.LeftToRight)
 
     def button(self, value='', symbol=None, tip=None, kind='', action=None, *, name=None):
         button = TooltipButton(value, objectName=kind)
@@ -149,16 +261,19 @@ class DesktopWindow(QMainWindow):
         brand.addWidget(glyph('star', 'mark', 35))
         brand.addWidget(text('星空好友助手', 'brand'), 1)
         box.addLayout(brand)
-        box.addSpacing(22)
+        caption = text('桌面工作台', 'railText')
+        caption.setContentsMargins(12, 3, 0, 0)
+        box.addWidget(caption)
+        box.addSpacing(15)
         self.nav_group = QButtonGroup(self)
         for index, (name, symbol) in enumerate(zip(self.PAGES, self.SYMBOLS)):
-            if index in (0, 4):
-                if index == 4:
+            if index in (0, 5):
+                if index == 5:
                     box.addSpacing(13)
                 caption = text('任务' if index == 0 else '管理', 'railText')
                 caption.setContentsMargins(12, 0, 0, 4)
                 box.addWidget(caption)
-            if index == 6:
+            if index == 7:
                 box.addStretch()
                 box.addWidget(rule('railRule'))
             button = self.button(f'  {name}', symbol, kind='nav', action=lambda n=index: self.select(n))
@@ -181,10 +296,17 @@ class DesktopWindow(QMainWindow):
         line.addWidget(text('›', 'muted'))
         line.addWidget(self.crumb)
         line.addStretch()
-        line.addWidget(glyph('phone', '', 22))
         self.connection_mode = text('', 'muted')
-        line.addWidget(self.connection_mode)
-        line.addWidget(self.button(symbol='settings', tip='打开设备与设置', kind='icon', action=lambda: self.select(5)))
+        connection = QFrame(objectName='connectionChip')
+        connection_row = row(4)
+        connection_row.setContentsMargins(7, 2, 10, 2)
+        connection_row.addWidget(glyph('phone', '', 22))
+        connection_row.addWidget(self.connection_mode)
+        connection.setLayout(connection_row)
+        line.addWidget(connection)
+        line.addWidget(self.action('show_saved_previews', '查看已保存样本与框选', 'target',
+                                   tip='只读打开本机样本和框选，不连接手机。'))
+        line.addWidget(self.button(symbol='settings', tip='打开设备与设置', kind='icon', action=lambda: self.select(6)))
         self.switch_button = self.button('返回旧版', tip='切换到旧版界面', action=lambda: self.session.request_mode('classic'))
         line.addWidget(self.switch_button)
         return bar
@@ -193,27 +315,45 @@ class DesktopWindow(QMainWindow):
         self.bubble.hide()
         self.stack.setCurrentIndex(index)
         self.nav[index].setChecked(True)
-        self.section.setText('任务' if index < 4 else '管理')
+        self.section.setText('关于' if index == 8 else '任务' if index < 5 else '管理')
         self.crumb.setText(self.PAGES[index])
-        if index == 6:
+        if index == 8 and not self.support_request_started:
+            self.refresh_public_supporters()
+        if index == 7:
             self.session.enqueue(self.refresh_log)
 
     def page(self, index, help_text):
         widget = QWidget(objectName='page')
         box = QVBoxLayout(widget)
-        box.setContentsMargins(28, 21, 28, 21)
-        box.setSpacing(14)
-        heading = row(6)
+        box.setContentsMargins(24, 18, 24, 22)
+        box.setSpacing(12)
+        intro = QFrame(objectName='pageIntro')
+        intro_layout = QBoxLayout(self.page_intro_direction(self.width()), intro)
+        intro_layout.setContentsMargins(17, 13, 17, 13)
+        intro_layout.setSpacing(8)
+        titles = QVBoxLayout()
+        titles.setSpacing(5)
+        heading = row(7)
+        heading.addWidget(glyph(self.SYMBOLS[index], 'pageIcon', 36))
         heading.addWidget(text(self.PAGES[index], 'title'))
         heading.addWidget(self.button(symbol='info', tip=help_text, kind='help'))
         heading.addStretch()
-        box.addLayout(heading)
-        return widget, box, heading
+        titles.addLayout(heading)
+        description = text(self.SUMMARIES[index], 'pageSummary')
+        description.setWordWrap(True)
+        titles.addWidget(description)
+        intro_layout.addLayout(titles, 1)
+        actions = row(7)
+        actions.addStretch()
+        intro_layout.addLayout(actions)
+        self.page_intros.append(intro_layout)
+        box.addWidget(intro)
+        return widget, box, actions
 
     def card(self, parent, title, symbol, tip=None):
         card = QFrame(objectName='card')
         box = QVBoxLayout(card)
-        box.setContentsMargins(16, 13, 16, 13)
+        box.setContentsMargins(16, 12, 16, 13)
         box.setSpacing(10)
         heading = row(9)
         heading.addWidget(glyph(symbol))
@@ -309,6 +449,44 @@ class DesktopWindow(QMainWindow):
                 check.setEnabled(not enabled_by.instate(['disabled']))
 
         self.refresh_fields.append(synchronize)
+        return line
+
+    def crop_preview(self, kind):
+        line = row(6)
+        preview = text('', 'muted')
+        preview.setObjectName(f'{kind}_crop_preview')
+        preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        preview.setFixedSize(72, 56)
+        caption = text('', 'small')
+        caption.setWordWrap(True)
+        line.addWidget(preview)
+        line.addWidget(caption)
+        open_sample = self.action('show_current_crop_preview', '查看', tip='放大当前样本', args=(kind,))
+        line.addWidget(open_sample)
+        previous = None
+
+        def synchronize():
+            nonlocal previous
+            state = self.controller.crop_preview_state(kind)
+            if state == previous:
+                return
+            previous = state
+            path, label, _ = state
+            image = QPixmap()
+            if path is not None:
+                try:
+                    image.loadFromData(path.read_bytes())
+                except OSError:
+                    pass
+                if image.isNull():
+                    label = '识别图片无法读取'
+            preview.setPixmap(image.scaled(72, 56, Qt.AspectRatioMode.KeepAspectRatio) if not image.isNull() else image)
+            preview.setAccessibleName(label)
+            caption.setText(label)
+            open_sample.setEnabled(not image.isNull())
+
+        self.refresh_fields.append(synchronize)
+        synchronize()
         return line
 
     def live_label(self, variable, role='muted'):
@@ -450,8 +628,34 @@ class DesktopWindow(QMainWindow):
             tree._selection = selection
 
     def farm(self):
+        return self.normal_farm_page()
+
+    def extreme(self):
+        widget, box, header = self.page(2, '独立极速实验流程，仅用于绑定的手机和默认布局。\n与普通种植、好友采集互斥；运行时不要手动操作手机。')
+        header.addWidget(self.action('bind_extreme_phone', '绑定当前手机', 'settings'))
+        header.addWidget(self.action('count_extreme_orders', '只读清点订单', 'log'))
+        header.addWidget(self.task_button('extreme', tip='自动收获、播种并读取订单，停止在当前触摸组结束后生效。'))
+        controls, _ = self.card(box, '极限参数', 'plant', '参数仅影响极限种植，下次启动生效。')
+        fields = row(15)
+        from crops import PRESETS
+        fields.addLayout(self.field('循环作物', self.combo('extreme_crop', tuple(PRESETS))), 2)
+        fields.addLayout(self.field('点击间隔（毫秒）', self.entry('extreme_interval_ms'), '50～3000 毫秒；暂不宣称未验证的更低间隔，以游戏回执为准。'), 1)
+        controls.addLayout(fields)
+        note = text('首次绑定前：自己的花园、24 块地、默认居中视角。绑定只保存在本机，不随发布包分发。', 'muted')
+        note.setWordWrap(True)
+        controls.addWidget(note)
+        metrics, _ = self.card(box, '本轮结果与测速', 'log')
+        metrics.addWidget(self.live_label(self.controller.extreme_status, 'state'))
+        note = text('日志拆分 HDC、截图、识别和触摸耗时。正常路径复用固定点，异常才恢复，不盲目重发已派发的收种。', 'muted')
+        note.setWordWrap(True)
+        metrics.addWidget(note)
+        box.addStretch()
+        return widget
+
+    def normal_farm_page(self):
         widget, box, header = self.page(1, '循环收获与播种。作物和启动模式下次启动时生效。\n运行时请保持手机解锁、画面不被遮挡，避免同时手动操作。')
-        header.addWidget(self.action('redetect_farm_grid', symbol='grid', tip='等当前手机任务结束。打开自己的花园并关掉遮挡地块的面板，再重新检测。', kind='icon'))
+        header.addWidget(self.action('redetect_farm_grid', '重新检测地块', 'grid',
+                                     tip='可在花园倒计时空档执行。打开自己的花园并关掉遮挡地块的面板。'))
         header.addWidget(self.action('resume_farm_from_garden', '按当前花园状态继续',
                                      tip='手动处理花园后的待确认批次恢复入口。'))
         header.addWidget(self.task_button('farm', tip='开始循环收获与播种'))
@@ -461,16 +665,26 @@ class DesktopWindow(QMainWindow):
         fields.addLayout(self.field('循环作物', self.combo('farm_crop', CHOICES, self.controller.farm_crop_changed), self.controller.FARM_TIMING['crop']), 2)
         fields.addLayout(self.field('成熟时间（分钟）', self.entry('farm_minutes', self.save('minutes')), '可设 0.1～1440 分钟。' + self.controller.FARM_TIMING['minutes']), 1)
         fields.addLayout(self.field('点击间隔（毫秒）', self.entry('farm_interval_ms', self.save('click_interval_ms')), '可设 50～3000 毫秒。' + self.controller.FARM_TIMING['click_interval_ms'] + '\n低于 200 毫秒时，请先观察手机是否漏点。'), 1)
+        fields.addLayout(self.crop_preview('farm'))
         controls.addLayout(fields)
+        controls.addWidget(rule())
         assets = row(15)
         assets.addLayout(self.swipe_speed_field('seedbar_scroll_speed'), 1)
         custom = self.entry('farm_custom_name', self.save('custom_name'), '自定义作物名称')
         assets.addLayout(self.field('自定义作物名称', custom, self.controller.FARM_TIMING['custom_name']), 1)
-        assets.addWidget(self.action('capture_farm_crop', symbol='camera', tip='等当前手机任务结束。打开手机作物栏并确保图标可见，再采集图标。', kind='icon'))
-        assets.addStretch(1)
+        assets.addWidget(self.action('capture_farm_crop', '采集播种图标', 'camera',
+                                     tip='可在花园倒计时空档执行。打开手机作物栏并确保图标可见。'),
+                         0, Qt.AlignmentFlag.AlignBottom)
         controls.addLayout(assets)
         self.farm_settings_feedback = self.live_label(self.controller.farm_settings_status, 'small')
         controls.addWidget(self.farm_settings_feedback)
+        controls, heading = self.card(box, '花园订单', 'log', '读取当前花园订单数量。')
+        heading.addWidget(self.live_label(self.controller.garden_order_status, 'state'))
+        heading.addWidget(self.action('count_garden_orders', '清点订单', 'refresh', '普通循环运行中会排队，作物倒计时继续。'))
+        speed = row()
+        speed.addLayout(self.swipe_speed_field('order_scroll_speed'), 1)
+        speed.addStretch(2)
+        controls.addLayout(speed)
         controls, _ = self.card(box, '运行选项', 'settings', '悬停各选项旁的图标查看生效时机。普通循环可在倒计时时调整多数运行参数。')
         grid = QGridLayout()
         grid.setHorizontalSpacing(20)
@@ -479,11 +693,13 @@ class DesktopWindow(QMainWindow):
             ('设备端批量点击', '一条命令最多点击 24 次。暂停在本组结束后生效。', 'farm_device_batch', 'device_batch', None),
             ('Windows 定时运行', '本轮后关闭窗口，由 Windows 启动下一轮。需保持登录。', 'farm_schedule', 'scheduled', None),
             ('自动打开鸿蒙星空', '检查手机前台并尝试打开星空。手机需要解锁。', 'farm_auto_open', 'auto_open', None),
-            ('等待时采集好友', '种植等待期间自动采集。采集间隔在「好友采集」里设置。', 'farm_friend_harvest', 'friend_harvest', None),
+            ('等待时采集好友', '种植等待期间自动采集。刷新间隔在「好友采集」里设置。', 'farm_friend_harvest', 'friend_harvest', None),
             ('异常后自动恢复', '普通循环持续重试，Windows 定时种植最多重试 3 次。', 'farm_auto_recover', 'auto_recover', None),
-            ('等待时关闭星空', '下次检查时重新打开，与等待时采集好友互斥。', 'farm_close_star', 'close_star_after_planting', self.controller.close_star_check),
+            ('等待时采集高阶好友', '种植等待期间按高阶好友名单搜索。刷新间隔在「好友采集」里设置。', 'farm_friend_harvest_high', 'friend_harvest_high', None),
+            ('等待时关闭星空', '最早的作物、订单或好友任务还有超过 1 分钟时关闭，到期自动打开。', 'farm_close_star', 'close_star_after_planting', self.controller.close_star_check),
             ('地块视觉补识别（Beta）', '启用视觉模型辅助识别地块。', 'farm_grid_model_beta', 'grid_model_beta', None),
-            ('定位失败时使用本地模型', '首轮用于作物栏。', 'farm_local_seedbar_model', 'local_seedbar_model', None),
+            ('本地模型辅助定位', '用于作物栏定位和「重新检测地块」校准。', 'farm_local_seedbar_model', 'local_seedbar_model', None),
+            ('保存本地模型诊断', '默认关闭。只保存实际模型调用的裁图、候选框和复核结果，不上传。', 'farm_local_model_diagnostics', 'local_model_diagnostics', None),
             ('慢速兼容模式', '适合动画较慢的手机。操作后多次截图，确认画面稳定再继续。', 'farm_slow_mode', 'slow_mode', None),
             ('防烧屏兼容模式', '识别时排除 WOL 悬浮窗。手机需授权屏幕采集，支持普通循环。', 'farm_burn_in_capture', 'burn_in_capture', None),
             ('关闭星空后恢复悬浮窗', '关闭后恢复 WOL 悬浮窗，重开前临时隐藏。抖音监听期间不可用。', 'farm_overlay_when_closed', 'overlay_when_star_closed', self.controller.overlay_check),
@@ -504,13 +720,6 @@ class DesktopWindow(QMainWindow):
         self.cancel_schedule = self.action('cancel_farm_schedule', symbol='stop', tip='取消 Windows 定时任务', kind='icon')
         schedule.addWidget(self.cancel_schedule)
         controls.addLayout(schedule)
-        controls, heading = self.card(box, '花园订单', 'log', '读取当前花园订单数量。')
-        heading.addWidget(self.live_label(self.controller.garden_order_status, 'state'))
-        heading.addWidget(self.action('count_garden_orders', '清点订单', 'refresh', '普通循环运行中会排队，作物倒计时继续。'))
-        speed = row()
-        speed.addLayout(self.swipe_speed_field('order_scroll_speed'), 1)
-        speed.addStretch(2)
-        controls.addLayout(speed)
         box.addStretch()
         return widget
 
@@ -523,36 +732,79 @@ class DesktopWindow(QMainWindow):
         return lambda: self.controller.save_farm_preference(setting)
 
     def harvest(self):
-        widget, box, header = self.page(2, '可以独立运行或在种植等待期间采集。连续无可采集好友时等待两分钟。')
+        widget, box, header = self.page(3, '可以独立运行或在种植等待期间采集。连续无可采集好友时等待两分钟。')
         header.addWidget(self.task_button('friends'))
-        controls, _ = self.card(box, '采集参数', 'people', '指定作物逐株复核。每天最多发送 200 次采集触摸。')
+        header.addWidget(self.action('start_high_friend_loop', '开始搜索高阶好友并采集'))
+        controls, heading = self.card(box, '作物与样本', 'people', '整园同品种时，命中一株就按剪刀数采集。额度以游戏界面为准。')
+        self.friend_status = text('', 'state')
+        heading.addWidget(self.friend_status)
         crops = row(15)
-        crops.addLayout(self.field('采集作物', self.combo('farm_friend_crop', FRIEND_CROP_CHOICES,
-                                                     self.save('friend_crop')), '选择单一作物时，先录入好友花园里的成熟作物样本。'), 1)
-        crops.addWidget(self.button('录入成熟作物样本', 'target', action=lambda: self.session.enqueue(
-            self.controller.capture_friend_crop)), alignment=Qt.AlignmentFlag.AlignBottom)
-        crops.addStretch(1)
+        crops.addLayout(self.field('采集作物', self.combo('farm_friend_crop', self.controller.friend_crop_choices,
+                                                     self.save('friend_crop')), '指定品种前先录入成熟样本。此方式假设好友整园种植同一种作物。'), 1)
+        crops.addLayout(self.crop_preview('friend'))
         controls.addLayout(crops)
+        samples = row()
+        samples.addWidget(self.action('capture_friend_crop', '录入成熟作物样本', 'target'))
+        samples.addWidget(self.action('add_friend_crop', '新增采集作物'))
+        samples.addStretch()
+        controls.addLayout(samples)
+        controls, _ = self.card(box, '识别方式', 'target')
         mode = row()
         tip = self.controller.FARM_TIMING['friend_fast_mode']
         mode.addLayout(self.toggle('快速模式', tip, 'farm_friend_fast_mode', self.save('friend_fast_mode'),
                                    help_action=lambda: self.session.enqueue(self.controller.show_friend_region_comparison)), 1)
         mode.addWidget(self.action('capture_friend_region', '框选识别范围', 'target'))
         controls.addLayout(mode)
+        probe = row()
+        probe.addLayout(self.toggle('固定一株预筛', self.controller.FARM_TIMING['friend_crop_probe'],
+                                    'farm_friend_crop_probe', self.save('friend_crop_probe')), 1)
+        probe.addWidget(self.action('capture_friend_probe', '设置预筛位置', 'target'))
+        controls.addLayout(probe)
+        controls, _ = self.card(box, '高阶好友', 'people', '只将确认的专属 ID 保存在本机，名称可留空。')
+        high = row()
+        high.addLayout(self.toggle('拜访过程中记录高阶用户ID', '仅在星球样式匹配时打开资料页确认 ID。',
+                                   'farm_friend_high_record', self.save('friend_high_record')), 1)
+        high.addWidget(self.action('capture_high_planet', '框选星球样式', 'target'))
+        high.addWidget(self.action('show_high_friends', '管理高阶好友名单'))
+        controls.addLayout(high)
+        regions = row()
+        regions.addWidget(self.action('capture_profile_regions', '框选资料识别区域', 'target'))
+        hint = text('可选校准：ID 必选，用户名可留空；未校准仍自动识别。', 'small')
+        hint.setWordWrap(True)
+        regions.addWidget(hint, 1)
+        controls.addLayout(regions)
+        manual_profile = row()
+        manual_profile.addWidget(self.action('capture_current_friend_profile', '录入当前好友资料'))
+        manual_hint = text('先打开好友个人资料页；只读取 ID 和名称，不点击或退出页面。', 'small')
+        manual_hint.setWordWrap(True)
+        manual_profile.addWidget(manual_hint, 1)
+        controls.addLayout(manual_profile)
+        cooldown = row()
+        cooldown.addWidget(self.action('configure_high_friend_cooldown', '设置采后复访间隔'))
+        cooldown_hint = text('按选定作物设置。仅确认采满 24 次且无剩余剪刀才暂缓拜访；不是游戏倒计时。', 'small')
+        cooldown_hint.setWordWrap(True)
+        cooldown.addWidget(cooldown_hint, 1)
+        controls.addLayout(cooldown)
+        controls, _ = self.card(box, '点击与刷新', 'refresh')
         interval = row(15)
         interval.addLayout(self.field('好友点击间隔（毫秒）', self.entry('farm_friend_interval_ms', self.save('friend_interval_ms')), '可设 50～3000 毫秒。' + self.controller.FARM_TIMING['friend_interval_ms']), 1)
+        refresh = QWidget()
+        refresh_fields = row()
+        refresh.setLayout(refresh_fields)
+        refresh_fields.setContentsMargins(0, 0, 0, 0)
+        save_refresh = self.save('friend_refresh_interval_seconds')
+        refresh_fields.addWidget(self.entry('farm_friend_refresh_value', save_refresh), 1)
+        refresh_fields.addWidget(self.combo('farm_friend_refresh_unit', ('秒', '分钟'), save_refresh))
+        interval.addLayout(self.field('刷新好友间隔', refresh,
+                                      self.controller.FARM_TIMING['friend_refresh_interval_seconds']), 1)
         interval.addLayout(self.swipe_speed_field('friend_refresh_speed'), 1)
-        interval.addStretch(1)
         controls.addLayout(interval)
         controls.addWidget(self.live_label(self.controller.farm_settings_status, 'small'))
-        _, heading = self.card(box, '采集状态', 'log')
-        self.friend_status = text('', 'state')
-        heading.addWidget(self.friend_status)
         box.addStretch()
         return widget
 
     def monitor(self):
-        widget, box, header = self.page(3, '先在手机 WOL 手动开启悬浮窗。抖音在前台时解除外部隐藏，离开时临时隐藏。')
+        widget, box, header = self.page(4, '先在手机 WOL 手动开启悬浮窗。抖音在前台时解除外部隐藏，离开时临时隐藏。')
         header.addWidget(self.task_button('monitor'))
         controls, _ = self.card(box, '监听设置', 'settings')
         fields = row(15)
@@ -576,7 +828,9 @@ class DesktopWindow(QMainWindow):
         for index, (key, name) in enumerate(labels):
             column = index % 2 * 2
             grid.addWidget(text(name, 'muted'), index // 2, column, Qt.AlignmentFlag.AlignTop)
-            grid.addWidget(self.live_label(values[key]), index // 2, column + 1)
+            value = self.live_label(values[key])
+            value.setWordWrap(True)
+            grid.addWidget(value, index // 2, column + 1)
         grid.setColumnStretch(1, 1)
         grid.setColumnStretch(3, 1)
         controls.addLayout(grid)
@@ -584,7 +838,7 @@ class DesktopWindow(QMainWindow):
         return widget
 
     def notifications(self):
-        widget, box, _ = self.page(4, '管理 WOL 配对、手机订阅和外出收获提醒。')
+        widget, box, _ = self.page(5, '管理 WOL 配对、手机订阅和外出收获提醒。')
         controls, _ = self.card(box, 'WOL 推送', 'phone', '刷新状态只查询配对和订阅，不发送通知，也不占用手机操作。')
         for variable in (self.controller.wol_pair_status, self.controller.wol_sender_status,
                          self.controller.wol_subscription_status, self.controller.wol_operation_status):
@@ -627,8 +881,8 @@ class DesktopWindow(QMainWindow):
         return widget
 
     def devices(self):
-        widget, box, header = self.page(5, '配置 HDC、OCR、设备连接与页面识别。')
-        header.addWidget(self.action('check', '检查连接', 'phone', '待当前手机任务结束后检查。', kind='primary'))
+        widget, box, header = self.page(6, '配置 HDC、OCR、设备连接与页面识别。')
+        header.addWidget(self.action('check', '检查连接', 'phone', '花园循环中检查当前任务绑定的手机。', kind='primary'))
         controls, _ = self.card(box, '设备连接', 'phone')
         line = row()
         address = self.combo('tcp_address', lambda: self.controller.tcp_box['values'], editable=True)
@@ -644,11 +898,17 @@ class DesktopWindow(QMainWindow):
         check_shortcut.setAutoRepeat(False)
         check_shortcut.activated.connect(check_on_enter)
         line.addLayout(self.field('TCP 地址', address, '输入或选择地址后按回车检查连接。USB 留空。'), 1)
-        line.addStretch(1)
+        line.addWidget(self.action('reconnect_garden', '立即重连',
+                                   tip='运行无线花园任务时，优先验证输入框中的地址。'))
+        line.addWidget(self.action('delete_tcp_history', '删除 TCP 历史',
+                                   tip='删除所选的历史记录，当前连接继续使用。'))
         controls.addLayout(line)
         locate = self.button('重新识别页面位置', 'target', name='redetect_page')
         menu = QMenu(locate)
-        for name in ('星空寻友', '我的花园', '花园订单', '好友花园', '好友列表', '抖音评论或消息'):
+        menu.addAction('识别范围图文说明…', lambda: self.session.invoke('show_page_redetect_guide'))
+        menu.addAction('查看已保存位置与框选…', lambda: self.session.invoke('show_saved_previews'))
+        menu.addSeparator()
+        for name in self.controller.PAGE_REDETECT_GUIDE:
             menu.addAction(name, lambda n=name: self.session.invoke('redetect_page', n))
         locate.setMenu(menu)
         line = row()
@@ -676,12 +936,11 @@ class DesktopWindow(QMainWindow):
         return widget
 
     def logs(self):
-        widget, box, header = self.page(6, '查看各任务的处理记录。')
+        widget, box, header = self.page(7, '查看各任务的处理记录。')
         header.addWidget(self.action('clear_log_preview', '清空预览', tip='清空界面日志，保留日志文件'))
         header.addWidget(self.action('open_logs', '打开日志目录', 'folder'))
         controls, _ = self.card(box, '处理记录', 'log')
-        self.log_box = QPlainTextEdit()
-        self.log_box.setReadOnly(True)
+        self.log_box = LogPreview(self.session.directory)
         self.log_box.setMinimumHeight(300)
         self.log_box.setAccessibleName('处理记录')
         self.log_index = '1.0'
@@ -689,6 +948,150 @@ class DesktopWindow(QMainWindow):
         controls.addWidget(self.log_box, 1)
         box.setStretchFactor(controls.parentWidget(), 1)
         return widget
+
+    def support(self):
+        widget, box, _ = self.page(8, '打赏完全自愿，不影响功能使用。可以扫码，也可以通过反馈和文档帮助项目。')
+        controls, _ = self.card(box, '请作者喝杯咖啡', 'heart')
+        note = text('给作者一点鼓励，或分享一次使用反馈，都很有帮助。打赏自愿，不影响任何功能。', 'muted')
+        note.setWordWrap(True)
+        controls.addWidget(note)
+        codes = row(12)
+        for title, filename in SUPPORT_CODES:
+            codes.addWidget(self.support_code(title, support_docs_dir() / filename), 1)
+        controls.addLayout(codes)
+
+        self.support_controls, self.support_heading = self.card(box, '支持榜单', 'star')
+        self.support_status = text('', 'muted')
+        self.support_status.setWordWrap(True)
+        self.support_status.hide()
+        self.support_controls.addWidget(self.support_status)
+        self.support_refresh = self.button('刷新榜单', kind='secondary', action=self.refresh_public_supporters)
+        self.support_refresh.hide()
+        self.support_heading.addWidget(self.support_refresh)
+        self.support_content = None
+        self.support_toggle = None
+        self.support_local_entries = supporter_entries(self.session.directory)
+        self.support_request_started = False
+        self.support_request = None
+        self.support_thread = None
+        self.support_deadline = 0
+        self.support_poll = QTimer(self, interval=100)
+        self.support_poll.timeout.connect(self.poll_public_supporters)
+        self.render_supporters(self.support_local_entries)
+
+        controls, _ = self.card(box, '鸣谢', 'people')
+        for note in (
+            '谢谢每一位帮忙试用、提交问题、提供复现截图和改进建议的朋友。',
+            '也感谢 PySide6、OpenCV、Tesseract 等开源项目及其维护者。',
+        ):
+            label = text(note, 'muted')
+            label.setWordWrap(True)
+            controls.addWidget(label)
+        box.addStretch()
+        return widget
+
+    def render_supporters(self, entries):
+        paused = isinstance(self.support_content, SupportRoll) and self.support_content.paused
+        for widget in (self.support_content, self.support_toggle):
+            if widget is not None:
+                widget.hide()
+                widget.deleteLater()
+        self.support_toggle = None
+        if not entries:
+            self.support_content = text('谢谢已经支持项目的朋友，公开名单整理中。', 'muted')
+        else:
+            roll = self.support_content = SupportRoll(entries)
+            if roll.rotates:
+                def toggle_roll():
+                    roll.set_paused(not roll.paused)
+                    toggle.setText('继续轮动' if roll.paused else '暂停轮动')
+                    toggle.setAccessibleName(toggle.text())
+
+                roll.set_paused(paused)
+                toggle = self.support_toggle = self.button(
+                    '继续轮动' if paused else '暂停轮动', tip='鼠标停在榜单上也会暂停', action=toggle_roll)
+                self.support_heading.addWidget(toggle)
+        self.support_controls.addWidget(self.support_content)
+
+    def refresh_public_supporters(self):
+        if self.support_request is not None:
+            return
+        if self.support_thread is not None and self.support_thread.is_alive():
+            self.support_status.setText('上一次连接尚未结束，请稍后刷新。')
+            return
+        self.support_request_started = True
+        self.support_refresh.setEnabled(False)
+        if self.support_status.isVisible():
+            self.support_status.setText('正在刷新公开榜单…')
+        self.support_request = SimpleQueue()
+        self.support_deadline = time.monotonic() + PUBLIC_UI_SECONDS
+        self.support_thread = Thread(target=load_public_supporters,
+                                     args=(support_docs_dir().parent, self.support_request), daemon=True)
+        self.support_thread.start()
+        self.support_poll.start()
+
+    def poll_public_supporters(self):
+        if self.support_request is None:
+            self.support_poll.stop()
+            return
+        try:
+            state, entries = self.support_request.get_nowait()
+        except Empty:
+            if time.monotonic() < self.support_deadline:
+                return
+            state, entries = 'offline', None
+        else:
+            self.support_thread = None
+        self.support_poll.stop()
+        self.support_request = None
+        self.support_refresh.setVisible(state != 'unconfigured')
+        self.support_refresh.setEnabled(True)
+        if state == 'online':
+            self.support_status.setText('来自公开在线名单')
+            self.render_supporters(entries)
+        elif state == 'offline':
+            self.support_status.setText('在线名单暂不可用，显示本机名单。' if self.support_local_entries
+                                        else '在线名单暂不可用，可稍后刷新。')
+            self.render_supporters(self.support_local_entries)
+        self.support_status.setVisible(state != 'unconfigured')
+
+    def support_code(self, title, path):
+        card = QFrame(objectName='supportOption')
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(12, 9, 12, 10)
+        layout.setSpacing(7)
+        layout.addWidget(text(title, 'strong'), 0, Qt.AlignmentFlag.AlignHCenter)
+        pixmap = QPixmap(str(path))
+        preview = text('', 'supportCode')
+        preview.setAccessibleName(title)
+        preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        preview.setFixedSize(210, 194)
+        layout.addWidget(preview, 0, Qt.AlignmentFlag.AlignHCenter)
+        if pixmap.isNull():
+            preview.setText('二维码暂不可用')
+        else:
+            preview.setPixmap(pixmap.scaled(202, 186, Qt.AspectRatioMode.KeepAspectRatio,
+                                           Qt.TransformationMode.SmoothTransformation))
+            enlarge = self.button('放大查看', tip=f'放大{title}',
+                                  action=lambda: self.open_support_code(title, pixmap))
+            enlarge.setAccessibleName(f'放大{title}')
+            layout.addWidget(enlarge, 0, Qt.AlignmentFlag.AlignHCenter)
+        return card
+
+    def open_support_code(self, title, pixmap):
+        dialog = QDialog(self, objectName='supportCodeDialog')
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.setWindowTitle(title)
+        layout = QVBoxLayout(dialog)
+        code = text('', 'supportCode')
+        code.setAccessibleName(title)
+        code.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        screen = self.screen().availableGeometry()
+        code.setPixmap(pixmap.scaled(min(560, screen.width() - 64), min(560, screen.height() - 110),
+                                     Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+        layout.addWidget(code)
+        layout.addWidget(self.button('关闭', action=dialog.accept), 0, Qt.AlignmentFlag.AlignHCenter)
+        dialog.open()
 
     def refresh_log(self):
         source = self.controller.logbox
@@ -701,9 +1104,7 @@ class DesktopWindow(QMainWindow):
             return
         scrollbar = self.log_box.verticalScrollBar()
         scroll_to_latest = scrollbar.value() == scrollbar.maximum()
-        cursor = QTextCursor(self.log_box.document())
-        cursor.movePosition(QTextCursor.MoveOperation.End)
-        cursor.insertText(source.get(self.log_index, end))
+        self.log_box.append_log(source.get(self.log_index, end))
         self.log_index = end
         if scroll_to_latest:
             scrollbar.setValue(scrollbar.maximum())
@@ -713,7 +1114,7 @@ class DesktopWindow(QMainWindow):
         for synchronize in self.refresh_fields:
             synchronize()
         self.refresh_accounts()
-        if self.stack.currentIndex() == 6:
+        if self.stack.currentIndex() == 7:
             self.refresh_log()
         self.update_value(self.activity.text(), c.status.get(), self.activity.setText)
         mode = 'TCP 连接模式' if c.tcp_address.get().strip() else 'USB 连接模式'

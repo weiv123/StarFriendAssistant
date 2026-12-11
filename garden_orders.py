@@ -94,6 +94,7 @@ class OrderVision:
         self.bubble_frame = None
         self.bubble_result = None, None
         self.evidence_frame = None
+        self.half_frame = None
         self.evidence = {}
         order_names = ('entry', 'timer', 'ready', 'panel', 'close', 'refreshing', 'submit', 'entry_delivery', 'backpack')
         paths = {name: assets / (name + '.png') for name in order_names}
@@ -123,10 +124,13 @@ class OrderVision:
         if self.evidence_frame is not frame:
             self.evidence_frame = frame
             self.evidence = {}
+            self.half_frame = None
         evidence = {}
         if half_size:
             # These UI templates were captured at half the order reference resolution.
-            smaller = cv2.resize(frame, None, fx=.5, fy=.5, interpolation=cv2.INTER_AREA)
+            if self.half_frame is None:
+                self.half_frame = cv2.resize(frame, None, fx=.5, fy=.5, interpolation=cv2.INTER_AREA)
+            smaller = self.half_frame
             search = tuple(edge//2 for edge in region)
             locate_template(smaller, self.templates[name], search, threshold, scales, evidence=evidence)
             if evidence['box'] is not None:
@@ -818,7 +822,9 @@ class GardenOrders:
         return self.vision.bubble(frame)
 
     def set_timer(self, started, crop):
+        ocr_start = time.perf_counter()
         remaining = self.read_timer(crop)
+        ocr_ms = round((time.perf_counter() - ocr_start)*1000)
         expires = started + remaining
         now = time.monotonic()
         # An expiring timer can still be part of the transition after a batch.
@@ -830,6 +836,7 @@ class GardenOrders:
         if deadline.date() != datetime.fromtimestamp(wall_now).date():
             scheduled = deadline.strftime('%Y-%m-%d %H:%M:%S')
         self.runner.log(f'花园订单倒计时读数 {remaining} 秒，下次检查 {scheduled}。')
+        self.runner.log(f'订单倒计时 OCR：{ocr_ms} 毫秒（含数字预处理）。')
         confirmed = expires >= now + TIMER_SETTLE_SECONDS
         if confirmed and self.uncertain_submission:
             self.save(self.count)
@@ -862,6 +869,7 @@ class GardenOrders:
         raise FarmStopped('复查后仍未识别到订单绿勾或倒计时。')
 
     def step(self, image=None, started=None, *, manual=False, can_submit=lambda: True):
+        tick = time.perf_counter()
         self.last_image = image
         self.last_frame = None
         self.scroll_failure = None
@@ -872,13 +880,21 @@ class GardenOrders:
             frame = self.last_frame = self.vision.frame(image)
             started = time.monotonic() if started is None else started
         counted = manual or self.count is None
+        prepared = time.perf_counter()
+        source = '新截图' if image is None else '沿用传入截图'
+        def log_stages(guarded):
+            self.runner.log(f'订单识别耗时：{source}及归一化 {round((prepared-tick)*1000)} 毫秒，'
+                            f'{"清点/入口检查" if counted else "订单面板检查"} {round((guarded-prepared)*1000)} 毫秒，'
+                            f'主页与气泡识别 {round((time.perf_counter()-guarded)*1000)} 毫秒。')
         if counted:
             try:
                 frame, started = self.recount(frame, pending=self.uncertain_submission)
             except OrderEntryUnavailable:
                 if manual:
                     raise
+                guarded = time.perf_counter()
                 state, position = self.read_bubble(frame)
+                log_stages(guarded)
                 if state != 'timer':
                     raise
                 return self.set_timer(started, position)
@@ -888,7 +904,9 @@ class GardenOrders:
             raise OrderPanelBlocked('已识别花园订单标题，暂未确认关闭按钮和列表区域。')
         if manual and not can_submit():
             return
+        guarded = time.perf_counter()
         state, position = self.read_bubble(frame)
+        log_stages(guarded)
         if state == 'ready' and self.uncertain_submission and not counted and can_submit():
             self.runner.log('上次订单点击结果待确认，重新清点当前可提交订单。')
             frame, started = self.recount(frame, pending=True)

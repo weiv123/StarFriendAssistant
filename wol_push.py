@@ -55,6 +55,7 @@ class Pairing:
     public_send: str = ''
     public_subscription: str = ''
     public_version: int = 0
+    fingerprint: str = ''
 
     def with_token(self, token):
         if self.token == token:
@@ -101,6 +102,8 @@ class PairingStore:
             record = Pairing(**json.loads(_dpapi(raw, decrypt=True)))
             if (not isinstance(record.target, str) or not record.target or
                     not isinstance(record.token, str) or not PAIRING_KEY.fullmatch(record.key) or
+                    not isinstance(record.fingerprint, str) or
+                    (record.fingerprint and not re.fullmatch(r'[0-9a-f]{64}', record.fingerprint)) or
                     record.public_version not in (0, 2) or
                     bool(record.public_send) != bool(record.public_subscription) or
                     any(not isinstance(value, str) or (value and not DEVICE_CREDENTIAL.fullmatch(value))

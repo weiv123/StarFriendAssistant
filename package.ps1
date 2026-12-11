@@ -35,7 +35,20 @@ if ($WolPublicUrl) {
     $wolPublicFiles += 'wol-public.json'
     if ($WolPublicCaFile) {
         $WolPublicCaFile = (Resolve-Path -LiteralPath $WolPublicCaFile).Path
-        & python -c 'import ssl,sys; from pathlib import Path; p=Path(sys.argv[1]); b=p.read_bytes(); assert len(b)<=5000 and b.count(b"-----BEGIN CERTIFICATE-----")==1 and b.count(b"-----END CERTIFICATE-----")==1 and b"PRIVATE KEY" not in b; ssl.create_default_context(cafile=str(p))' $WolPublicCaFile
+        # Pass code on stdin: Windows PowerShell 5.1 strips quotes in native -c arguments.
+        $verifyCa = @'
+import ssl
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+data = path.read_bytes()
+if (len(data) > 5000 or data.count(b"-----BEGIN CERTIFICATE-----") != 1
+        or data.count(b"-----END CERTIFICATE-----") != 1 or b"PRIVATE KEY" in data):
+    raise ValueError("invalid public CA certificate PEM")
+ssl.create_default_context(cafile=str(path))
+'@
+        $verifyCa | & python - $WolPublicCaFile
         if ($LASTEXITCODE -ne 0) { throw 'WolPublicCaFile 必须是最多 5000 字节的公开 CA 证书 PEM' }
         $wolPublicFiles += 'wol-public-ca.crt'
     }
@@ -84,14 +97,22 @@ $qtLicenses = @('LGPL-3.0-only.txt', 'GPL-3.0-only.txt')
 $qtRuntimeFiles = @('Qt6Core.dll', 'Qt6Gui.dll', 'Qt6Widgets.dll', 'Qt6Svg.dll', 'plugins/platforms/qwindows.dll')
 $docFiles = @(
     'burn-in-placement-protocol.md', 'wol-qr-pairing-protocol.md', 'windows-preview.png',
-    'friend-recognition-regions.png', 'friend-recognition-fast.png',
+    'friend-recognition-regions.png', 'friend-recognition-fast.png', 'friend-crop-selection-example.png',
     '微信赞赏码PixPin_2026-12-02_10-44-44.png', '支付宝PixPin_2026-12-02_10-45-29.png'
 )
 foreach ($required in @(
     (Join-Path $projectRoot 'assets\farm\grid_model.json'),
     (Join-Path $projectRoot 'assets\friend\board_rim_1.png'),
     (Join-Path $projectRoot 'assets\friend\board_rim_2.png'),
+    (Join-Path $projectRoot 'assets\friend\board_rim_wide_1.png'),
+    (Join-Path $projectRoot 'assets\friend\board_rim_wide_2.png'),
     (Join-Path $projectRoot 'assets\orders\backpack.png'),
+    (Join-Path $projectRoot 'assets\page_redetect\douyin-comments.jpg'),
+    (Join-Path $projectRoot 'assets\page_redetect\friend-garden.jpg'),
+    (Join-Path $projectRoot 'assets\page_redetect\friend-list.jpg'),
+    (Join-Path $projectRoot 'assets\page_redetect\garden-orders.jpg'),
+    (Join-Path $projectRoot 'assets\page_redetect\own-garden.jpg'),
+    (Join-Path $projectRoot 'assets\page_redetect\star-search.jpg'),
     (Join-Path $projectRoot $phoneHelper),
     (Join-Path $HdcDir 'hdc.exe'), (Join-Path $HdcDir 'libusb_shared.dll'),
     (Join-Path $HdcDir 'NOTICE.txt'), (Join-Path $TesseractDir 'tesseract.exe'),
@@ -126,6 +147,13 @@ VSVersionInfo(
     --distpath $distRoot --workpath $buildCache --specpath $specDir (Join-Path $projectRoot 'app.py')
 if ($LASTEXITCODE -ne 0) { throw 'PyInstaller 打包失败' }
 $bundle = Join-Path $distRoot 'StarFriendAssistant'
+$supporterFiles = @()
+$supporterConfig = Join-Path $projectRoot 'supporters-public.json'
+if (Test-Path -LiteralPath $supporterConfig -PathType Leaf) {
+    # Only the public feed URL is bundled, not the local list under data/.
+    Copy-Item -LiteralPath $supporterConfig -Destination (Join-Path $bundle 'supporters-public.json')
+    $supporterFiles += 'supporters-public.json'
+}
 if ($WolPublicUrl) {
     $wolConfig = @{ url = $WolPublicUrl }
     if ($WolPublicCaFile) {
@@ -239,7 +267,7 @@ $requiredFiles = @(
     '使用说明和第三方组件/OpenHarmony-SDK-NOTICE.txt',
     '使用说明和第三方组件/组件来源.txt'
 )
-$requiredFiles += $maintenanceFiles + $wolPublicFiles + @('release-files.json')
+$requiredFiles += $maintenanceFiles + $wolPublicFiles + $supporterFiles + @('release-files.json')
 $requiredFiles += $qtLicenses | ForEach-Object { "使用说明和第三方组件/$_" }
 $requiredFiles += $qtRuntimeFiles | ForEach-Object { "_internal/PySide6/$_" }
 $requiredFiles += $hdcFiles | ForEach-Object { "tools/hdc/$_" }

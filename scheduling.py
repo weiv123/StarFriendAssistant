@@ -20,6 +20,9 @@ REMINDER_START_WINDOW = 60
 class ScheduleError(RuntimeError):
     pass
 
+class ScheduleLockBusy(ScheduleError):
+    pass
+
 class FarmRunLock:
     def __init__(self, data):
         self.path = Path(data) / 'farm.lock'; self.file = None
@@ -31,7 +34,7 @@ class FarmRunLock:
         try: msvcrt.locking(self.file.fileno(), msvcrt.LK_NBLCK, 1)
         except OSError as exc:
             self.file.close(); self.file = None
-            raise ScheduleError('已有其他种植任务正在运行，请勿同时启动。') from exc
+            raise ScheduleLockBusy('已有其他种植任务正在运行，请勿同时启动。') from exc
         return self
     def __exit__(self, *args):
         if self.file:
@@ -89,18 +92,25 @@ def register_task(job, root):
     name = str(job.get('task_name', ''))
     if not TASK_RE.fullmatch(name): raise ScheduleError('计划任务名称无效。')
     due = float(job['next_run_at'])
-    if due <= time.time(): raise ScheduleError('计划启动时间已过，请重新设置。')
+    automatic = job.get('automatic') is True and job.get('kind') == HARVEST_REMINDER
+    if automatic:
+        trigger_at = float(job['trigger_at'])
+    else:
+        if due <= time.time():
+            raise ScheduleError('计划启动时间已过，请重新设置。')
+        trigger_at = due
     reminder = job.get('kind') in (HARVEST_REMINDER, LOCK_PAUSE_REMINDER)
     reminder_test = reminder and job.get('test_once') is True
     option = '--scheduled-run'
     if job.get('kind') == LOCK_PAUSE_REMINDER:
         option = '--lock-pause-push-test'
     elif reminder:
-        option = '--harvest-reminder-test' if reminder_test else '--harvest-reminder'
+        option = ('--auto-harvest-reminder' if job.get('automatic') else
+                  '--harvest-reminder-test' if reminder_test else '--harvest-reminder')
     executable, arguments = invocation(root, option)
     settings = ('-AllowStartIfOnBatteries -DontStopIfGoingOnBatteries' if reminder
                 else '-StartWhenAvailable -WakeToRun')
-    triggers = f"""$at=[DateTimeOffset]::FromUnixTimeMilliseconds({int(due * 1000)}).LocalDateTime
+    triggers = f"""$at=[DateTimeOffset]::FromUnixTimeMilliseconds({int(trigger_at * 1000)}).LocalDateTime
 $triggers=New-ScheduledTaskTrigger -Once -At $at"""
     interval = job.get('repeat_seconds') if reminder else None
     if interval is not None:
@@ -111,11 +121,22 @@ $triggers=New-ScheduledTaskTrigger -Once -At $at"""
         phases = (59 + interval) // interval
         last_phase = 0 if reminder_test else phases - 1
         triggers = f"""$triggers=foreach ($phase in 0..{last_phase}) {{
-    $at=[DateTimeOffset]::FromUnixTimeMilliseconds({int(due * 1000)} + $phase * {interval * 1000}).LocalDateTime
+    $at=[DateTimeOffset]::FromUnixTimeMilliseconds({int(trigger_at * 1000)} + $phase * {interval * 1000}).LocalDateTime
     $trigger=New-ScheduledTaskTrigger -Once -At $at -RepetitionInterval (New-TimeSpan -Seconds {interval * phases})
     $trigger.Repetition.StopAtDurationEnd=$false
     $trigger
 }}"""
+        if automatic and 'catch_up_at' in job:
+            catch_up_at = int(job['catch_up_at'] * 1000)
+            catch_up_cycle = (job['catch_up_at'] - due) // interval
+            catch_up_end = int((due + catch_up_cycle * interval + min(REMINDER_START_WINDOW, interval)) * 1000)
+            triggers += f"""
+$catchUpAt=[DateTimeOffset]::FromUnixTimeMilliseconds({catch_up_at}).LocalDateTime
+$catchUp=New-ScheduledTaskTrigger -Once -At $catchUpAt
+$catchUp.EndBoundary=[DateTimeOffset]::FromUnixTimeMilliseconds({catch_up_end}).ToLocalTime().ToString('s')
+$triggers = @($triggers) + $catchUp"""
+    if automatic:
+        settings += ' -StartWhenAvailable'
     if reminder and (interval is None or reminder_test):
         window = min(REMINDER_START_WINDOW, interval) if interval is not None else REMINDER_START_WINDOW
         end = int((due + window - int(reminder_test)) * 1000)
@@ -132,7 +153,8 @@ Register-ScheduledTask -TaskName {ps_quote(name)} -Action $action -Trigger $trig
 
 def arm_job(data, root, job, due):
     job = dict(job)
-    if not job.get('task_name'): job['task_name'] = 'StarGarden_' + uuid.uuid4().hex[:24]
+    if not job.get('task_name') or job.get('status') == 'cancelled':
+        job['task_name'] = 'StarGarden_' + uuid.uuid4().hex[:24]
     if not TASK_RE.fullmatch(str(job['task_name'])): raise ScheduleError('计划任务名称无效。')
     job.update(version=1, status='arming', next_run_at=float(due))
     write_job(data, job)
@@ -149,13 +171,28 @@ def arm_job(data, root, job, due):
     job['status'] = 'armed'; job.pop('last_error', None); write_job(data, job)
     return job
 
-def cancel_job(data):
+def mark_job_cancelled(data):
     job = read_job(data)
-    if not job: return False
-    job['status'] = 'cancelled'; write_job(data, job)
+    if job is None:
+        return None
+    job['status'] = 'cancelled'
+    write_job(data, job)
+    return job['task_name']
+
+
+def unregister_job(name):
+    if not TASK_RE.fullmatch(name):
+        raise ScheduleError('计划任务名称无效。')
     script = f"""$ErrorActionPreference='Stop'
-$task=Get-ScheduledTask -TaskName {ps_quote(job['task_name'])} -ErrorAction SilentlyContinue
-if ($task) {{ Unregister-ScheduledTask -TaskName {ps_quote(job['task_name'])} -Confirm:$false }}
+$task=Get-ScheduledTask -TaskName {ps_quote(name)} -ErrorAction SilentlyContinue
+if ($task) {{ Unregister-ScheduledTask -TaskName {ps_quote(name)} -Confirm:$false }}
 """
     powershell(script)
+
+
+def cancel_job(data):
+    name = mark_job_cancelled(data)
+    if name is None:
+        return False
+    unregister_job(name)
     return True

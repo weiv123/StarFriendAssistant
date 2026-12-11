@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tkinter as tk
 import unittest
@@ -34,6 +35,7 @@ class DesktopIntegrationTest(unittest.TestCase):
         temporary = self.enterContext(tempfile.TemporaryDirectory())
         self.folder = Path(temporary)
         self.enterContext(patch.object(app, 'DATA', self.folder))
+        self.enterContext(patch('desktop_support.public_supporters_url', return_value=None))
         try:
             self.open_app()
         except tk.TclError as exc:
@@ -86,6 +88,31 @@ class DesktopIntegrationTest(unittest.TestCase):
         self.assertEqual(self.session.mode, 'modern')
         self.assertEqual(self.session.window.accounts.toPlainText(), '1000000123')
 
+    def test_profile_regions_action_routes_to_shared_picker(self):
+        from PySide6.QtWidgets import QPushButton
+
+        window = self.open_modern()
+        button, = [button for button in window.findChildren(QPushButton)
+                   if button.property('actionName') == 'capture_profile_regions']
+        self.assertEqual(button.text(), '框选资料识别区域')
+        with patch.object(self.controller, 'capture_profile_regions') as capture:
+            button.click()
+            self.wait_for(lambda: capture.called)
+            capture.assert_called_once_with()
+
+    def test_manual_profile_import_action_routes_to_read_only_controller(self):
+        from PySide6.QtWidgets import QPushButton
+
+        window = self.open_modern()
+        window.select(window.PAGES.index('好友采集'))
+        button, = [item for item in window.findChildren(QPushButton)
+                   if item.property('actionName') == 'capture_current_friend_profile']
+        self.assertEqual(button.text(), '录入当前好友资料')
+        with patch.object(self.controller, 'capture_current_friend_profile') as capture:
+            button.click()
+            self.wait_for(lambda: capture.called)
+            capture.assert_called_once_with()
+
     def test_manual_farm_resume_uses_controller_in_modern_view(self):
         from PySide6.QtWidgets import QPushButton
 
@@ -99,10 +126,340 @@ class DesktopIntegrationTest(unittest.TestCase):
             self.wait_for(lambda: resume.called)
             resume.assert_called_once_with()
 
+    def test_saved_preview_global_button_dispatches_read_only_viewer(self):
+        from PySide6.QtWidgets import QPushButton
+        window = self.open_modern()
+        button, = [w for w in window.findChildren(QPushButton)
+                   if w.property('actionName') == 'show_saved_previews']
+        with patch.object(self.controller, 'show_saved_previews') as show:
+            button.click()
+            self.wait_for(lambda: show.called)
+            show.assert_called_once_with()
+
+    def test_modern_pages_fit_at_minimum_and_default_width(self):
+        from PySide6.QtWidgets import QApplication, QBoxLayout, QFrame, QPushButton
+
+        window = self.open_modern()
+        for width, height, direction in (
+            (940, 620, QBoxLayout.Direction.TopToBottom),
+            (1160, 760, QBoxLayout.Direction.LeftToRight),
+            (940, 620, QBoxLayout.Direction.TopToBottom),
+        ):
+            window.resize(width, height)
+            for index, name in enumerate(window.PAGES):
+                with self.subTest(width=width, page=name):
+                    window.select(index)
+                    QApplication.processEvents()
+                    scroll = window.stack.currentWidget()
+                    intro = scroll.widget().findChild(QFrame, 'pageIntro')
+                    self.assertTrue(intro.isVisible())
+                    self.assertEqual(intro.layout().direction(), direction)
+                    self.assertEqual(scroll.horizontalScrollBar().maximum(), 0)
+                    actions = [button for button in intro.findChildren(QPushButton)
+                               if button.property('actionName')]
+                    for button in actions:
+                        self.assertGreaterEqual(button.x(), 0)
+                        self.assertLessEqual(button.x() + button.width(), intro.width())
+
+    def test_reorganized_controls_keep_existing_callbacks(self):
+        from PySide6.QtWidgets import QPushButton
+
+        window = self.open_modern()
+        for page, method, caption in (
+            (1, 'redetect_farm_grid', '重新检测地块'),
+            (1, 'count_garden_orders', '清点订单'),
+            (2, 'bind_extreme_phone', '绑定当前手机'),
+            (2, 'count_extreme_orders', '只读清点订单'),
+            (3, 'capture_friend_crop', '录入成熟作物样本'),
+            (3, 'capture_friend_region', '框选识别范围'),
+        ):
+            with self.subTest(method=method):
+                window.select(page)
+                panel = window.stack.currentWidget().widget()
+                button, = [control for control in panel.findChildren(QPushButton)
+                           if control.property('actionName') == method]
+                self.assertEqual(button.text(), caption)
+                self.assertTrue(button.isVisibleTo(panel))
+                with patch.object(self.controller, method) as action:
+                    button.click()
+                    self.wait_for(lambda: action.called)
+                    action.assert_called_once_with()
+
+    def test_support_page_shows_original_local_codes_without_mock_records(self):
+        from PySide6.QtWidgets import QDialog, QLabel, QPushButton
+        from desktop_ui import SUPPORT_CODES, support_docs_dir
+
+        window = self.open_modern()
+        window.nav[-1].click()
+        self.wait_for(lambda: window.crumb.text() == '支持作者')
+        panel = window.stack.currentWidget().widget()
+        labels = panel.findChildren(QLabel)
+        self.assertIn('支持榜单', [label.text() for label in labels])
+        self.assertIn('谢谢已经支持项目的朋友，公开名单整理中。', [label.text() for label in labels])
+        self.assertFalse(any('示例' in label.text() for label in labels))
+        self.assertFalse(any(label.property('role') == 'supportAmount' for label in labels))
+        self.assertIn('鸣谢', [label.text() for label in labels])
+        package_script = (support_docs_dir().parent / 'package.ps1').read_text(encoding='utf-8')
+        for title, filename in SUPPORT_CODES:
+            with self.subTest(title=title):
+                self.assertTrue((support_docs_dir() / filename).is_file())
+                self.assertIn(filename, package_script)
+                code, = [label for label in labels if label.accessibleName() == title]
+                self.assertFalse(code.pixmap().isNull())
+                button, = [control for control in panel.findChildren(QPushButton)
+                           if control.toolTip() == f'放大{title}']
+                with patch.object(self.session, 'invoke') as invoke:
+                    button.click()
+                    self.wait_for(lambda: any(dialog.isVisible() for dialog in window.findChildren(QDialog)))
+                    dialog, = [dialog for dialog in window.findChildren(QDialog) if dialog.isVisible()]
+                    self.assertEqual(dialog.windowTitle(), title)
+                    large, = dialog.findChildren(QLabel)
+                    self.assertGreater(large.pixmap().width(), code.pixmap().width())
+                    dialog.close()
+                    invoke.assert_not_called()
+
+    def test_support_roll_moves_wraps_and_can_pause(self):
+        from PySide6.QtWidgets import QLabel, QPushButton
+        from desktop_support import SupportRoll
+
+        # Fixtures exercise the layout only; the project ships no placeholder donations.
+        (self.folder / 'supporters.json').write_text(json.dumps([
+            {'name': 'B', 'amount': 5.50}, {'name': 'A', 'amount': 80},
+            {'name': 'C', 'amount': '20.00'}, {'amount': '10.25'},
+            {'name': 'invalid', 'amount': '-2'},
+        ]), encoding='utf-8')
+        window = self.open_modern()
+        window.select(window.PAGES.index('支持作者'))
+        panel = window.stack.currentWidget().widget()
+        roll = panel.findChild(SupportRoll)
+        self.assertTrue(roll.rotates)
+        labels = roll.findChildren(QLabel)
+        self.assertEqual([item.text() for item in labels if item.property('role') == 'supportAmount'][:4],
+                         ['¥80', '¥20', '¥10.25', '¥5.50'])
+        self.assertIn('匿名支持者', [item.text() for item in labels])
+        self.assertEqual(roll.verticalScrollBar().maximum(), roll.count * roll.ROW_HEIGHT)
+        toggle, = [button for button in panel.findChildren(QPushButton) if button.text() == '暂停轮动']
+        toggle.click()
+        self.assertFalse(roll.timer.isActive())
+        self.assertEqual(toggle.text(), '继续轮动')
+        roll.advance()
+        self.assertEqual(roll.position, 0)
+        toggle.click()
+        with patch.object(roll, 'underMouse', return_value=False):
+            roll.sync_timer()
+            self.assertTrue(roll.timer.isActive())
+            roll.timer.stop()  # Step deterministically without waiting for the interval.
+            for position in (1, 2, 3, 0):
+                roll.advance()
+                self.wait_for(lambda: roll.position == position)
+                self.assertEqual(roll.verticalScrollBar().value(), position * roll.ROW_HEIGHT)
+        window.select(1)
+        self.assertFalse(roll.timer.isActive())
+
+    def test_support_page_handles_missing_images_without_external_links(self):
+        from PySide6.QtWidgets import QLabel, QPushButton
+
+        with patch('desktop_ui.support_docs_dir', return_value=self.folder):
+            window = self.open_modern()
+        window.select(window.PAGES.index('支持作者'))
+        panel = window.stack.currentWidget().widget()
+        labels = panel.findChildren(QLabel)
+        self.assertEqual([label.text() for label in labels].count('二维码暂不可用'), 2)
+        self.assertFalse(any(button.text() == '放大查看' for button in panel.findChildren(QPushButton)))
+        window.select(1)
+        self.assertEqual(window.crumb.text(), '自动种植')
+
+    def test_public_supporters_load_only_on_entry_and_win_over_local(self):
+        from decimal import Decimal
+        from PySide6.QtWidgets import QLabel
+        from desktop_support import SupportRoll
+
+        (self.folder / 'supporters.json').write_text('[{"name":"local","amount":10}]', encoding='utf-8')
+        arrived, release = threading.Event(), threading.Event()
+
+        def load(_root, result):
+            arrived.set()
+            release.wait(2)
+            result.put(('online', [('online', Decimal(42))]))
+
+        with patch('desktop_ui.load_public_supporters', side_effect=load) as worker:
+            try:
+                window = self.open_modern()
+                worker.assert_not_called()
+                window.nav[-1].click()
+                self.assertTrue(arrived.wait(1))
+                self.assertIsInstance(window.support_content, SupportRoll)
+                self.assertFalse(window.support_refresh.isEnabled())
+                release.set()
+                self.wait_for(lambda: window.support_status.text() == '来自公开在线名单')
+                self.assertIn('online', [label.text() for label in window.support_content.findChildren(QLabel)])
+                self.assertNotIn('local', [label.text() for label in window.support_content.findChildren(QLabel)])
+            finally:
+                release.set()
+
+    def test_support_refresh_falls_back_and_empty_online_list_remains_authoritative(self):
+        from PySide6.QtWidgets import QLabel
+
+        (self.folder / 'supporters.json').write_text('[{"name":"local","amount":10}]', encoding='utf-8')
+        states = iter((('offline', None), ('online', [])))
+        with patch('desktop_ui.load_public_supporters', side_effect=lambda root, result: result.put(next(states))):
+            window = self.open_modern()
+            window.nav[-1].click()
+            self.wait_for(lambda: window.support_status.text().startswith('在线名单暂不可用'))
+            self.assertIn('local', [label.text() for label in window.support_content.findChildren(QLabel)])
+            window.support_refresh.click()
+            self.wait_for(lambda: window.support_status.text() == '来自公开在线名单')
+            self.assertEqual(window.support_content.text(), '谢谢已经支持项目的朋友，公开名单整理中。')
+
+    def test_save_named_friend_samples_then_switch_preview_and_restart(self):
+        from PIL import Image
+        import numpy as np
+        from tkinter import ttk
+        from PySide6.QtWidgets import QCheckBox, QLabel, QComboBox
+        from crops import CUSTOM_FRIEND_CROP, friend_crop_sample_path
+        from page_positions import PagePositions
+
+        window = self.open_modern()
+        window.select(window.PAGES.index('好友采集'))
+        preview = window.findChild(QLabel, 'friend_crop_preview')
+        choices = window.findChild(QComboBox, 'farm_friend_crop')
+        rng = np.random.default_rng(51)
+
+        def save_sample(crop, *, new):
+            image = Image.new('RGB', (630, 1422))
+            patch = rng.integers(20, 230, (32, 40, 3), dtype=np.uint8)
+            self.controller.show_friend_crop_picker(image, crop, [((240, 675), patch)], new)
+            picker = next(child for child in self.root.winfo_children() if isinstance(child, tk.Toplevel))
+            canvas = next(child for child in picker.winfo_children() if isinstance(child, ttk.Label) and getattr(child, 'image', None))
+            self.root.update()
+            if crop == CUSTOM_FRIEND_CROP:
+                controls = next(child for child in picker.winfo_children() if isinstance(child, ttk.Frame))
+                example_button = next(child for child in controls.winfo_children() if isinstance(child, ttk.Button))
+                example_button.invoke()
+                example = next(child for child in picker.winfo_children() if isinstance(child, tk.Toplevel))
+                picture = next(child for child in example.winfo_children() if isinstance(child, ttk.Label))
+                self.assertGreater(picture.image.width(), 200)
+                example.destroy()
+            canvas.event_generate('<Button-1>', x=240, y=165)
+            self.wait_for(lambda: not picker.winfo_exists())
+            return friend_crop_sample_path(self.folder, crop)
+
+        legacy = save_sample(CUSTOM_FRIEND_CROP, new=False)
+        self.assertTrue(legacy.is_file())
+        legacy_bytes = legacy.read_bytes()
+        first = save_sample('雨后铃兰', new=True)
+        first_bytes = first.read_bytes()
+        second = save_sample('橙色雏菊', new=True)
+        self.wait_for(lambda: choices.currentText() == '橙色雏菊')
+        self.assertGreaterEqual(choices.findText('雨后铃兰'), 0)
+        self.assertGreaterEqual(choices.findText(CUSTOM_FRIEND_CROP), 0)
+        self.assertFalse(preview.pixmap().isNull())
+        second_color = preview.pixmap().toImage().pixelColor(36, 28)
+        index = choices.findText('雨后铃兰')
+        choices.setCurrentIndex(index)
+        choices.activated.emit(index)
+        self.wait_for(lambda: preview.pixmap().toImage().pixelColor(36, 28) != second_color)
+        self.assertEqual(first.read_bytes(), first_bytes)
+        second_bytes = second.read_bytes()
+        save_sample('雨后铃兰', new=False)
+        self.assertNotEqual(first.read_bytes(), first_bytes)
+        self.assertEqual(second.read_bytes(), second_bytes)
+        self.assertEqual(legacy.read_bytes(), legacy_bytes)
+
+        recorded_sample = first.read_bytes()
+        size = (1260, 2844)
+        positions = PagePositions(self.folder, 'test-phone', size, 'friend_crop_probe')
+        self.controller.show_friend_crop_picker(
+            Image.new('RGB', (630, 1422)), '雨后铃兰', [((240, 675), np.zeros((32, 40, 3), dtype=np.uint8))],
+            probe_context=(positions, (True, (8, -10))))
+        picker = next(child for child in self.root.winfo_children() if isinstance(child, tk.Toplevel))
+        canvas = next(child for child in picker.winfo_children() if isinstance(child, ttk.Label) and getattr(child, 'image', None))
+        self.root.update()
+        canvas.event_generate('<Button-1>', x=240, y=165)
+        self.wait_for(lambda: not picker.winfo_exists())
+        self.assertEqual(PagePositions(self.folder, 'test-phone', size, 'friend_crop_probe').values,
+                         {'雨后铃兰': [232, 685, 1]})
+        self.assertEqual(first.read_bytes(), recorded_sample)
+        toggle = window.findChild(QCheckBox, 'farm_friend_crop_probe')
+        self.assertFalse(toggle.isChecked())
+        toggle.click()
+        self.wait_for(lambda: self.controller.farm_friend_crop_probe.get())
+
+        window.close()
+        self.wait_for(lambda: self.session.closed)
+        self.open_app()
+        self.assertEqual(self.controller.farm_friend_crop.get(), '雨后铃兰')
+        self.assertEqual(self.controller.crop_preview('friend')[0], first)
+        self.assertTrue(self.controller.farm_friend_crop_probe.get())
+
+    def test_seed_preview_uses_current_device_then_base_icon(self):
+        from types import SimpleNamespace
+        from PIL import Image
+        from page_positions import PagePositions
+        from seedbar_calibration import save_device_seed, seed_template_path
+        from PySide6.QtWidgets import QLabel
+
+        window = self.open_modern()
+        self.controller.farm_crop.set('黄色向日葵')
+        address, size = '172.18.0.1:5252', (1260, 2844)
+        self.controller.tcp_address.set(address)
+        self.controller.preview_device = SimpleNamespace(device=address, screen_size=size, address=address,
+                                                         hdc=self.controller.hdc.get())
+        positions = PagePositions(self.folder, address, size, 'farm_seedbar')
+        sample = seed_template_path(positions, '黄色向日葵')
+        save_device_seed(Image.new('RGB', (80, 90), 'purple'), sample)
+        self.assertEqual(self.controller.crop_preview('farm'), (sample, '当前设备图标'))
+        preview = window.findChild(QLabel, 'farm_crop_preview')
+        self.wait_for(lambda: preview.accessibleName() == '当前设备图标')
+        self.assertFalse(preview.pixmap().isNull())
+        self.controller.tcp_address.set('')
+        self.wait_for(lambda: preview.accessibleName() == '基准图标')
+        self.assertTrue(self.controller.crop_preview('farm')[0].is_file())
+
+    def test_page_redetect_menu_opens_all_annotated_examples_offline(self):
+        from tkinter import ttk
+        from PySide6.QtWidgets import QPushButton
+
+        window = self.open_modern()
+        locate = next(item for item in window.findChildren(QPushButton) if item.property('actionName') == 'redetect_page')
+        help_action = locate.menu().actions()[0]
+        self.assertIn('图文说明', help_action.text())
+        with patch.object(self.controller, 'launch') as launch:
+            help_action.trigger()
+            self.wait_for(lambda: any(isinstance(widget, tk.Toplevel) for widget in self.root.winfo_children()))
+            dialog = next(widget for widget in self.root.winfo_children() if isinstance(widget, tk.Toplevel))
+            frame, = dialog.winfo_children()
+            chooser = next(widget for widget in frame.winfo_children() if isinstance(widget, ttk.Combobox))
+            preview = next(widget for widget in frame.winfo_children() if hasattr(widget, 'image'))
+            self.assertEqual(tuple(chooser['values']), tuple(self.controller.PAGE_REDETECT_GUIDE))
+            for index in range(len(chooser['values'])):
+                chooser.current(index)
+                chooser.event_generate('<<ComboboxSelected>>')
+                self.assertGreater(preview.image.width(), 200)
+            launch.assert_not_called()
+            dialog.destroy()
+
+    def test_local_model_diagnostics_toggle_is_independent_and_persists(self):
+        from PySide6.QtWidgets import QCheckBox
+
+        window = self.open_modern()
+        window.select(1)
+        check = window.findChild(QCheckBox, 'farm_local_model_diagnostics')
+        self.assertIsNotNone(check)
+        self.assertFalse(check.isChecked())
+        control = self.controller.garden_control = app.GardenControl(self.controller.stop)
+        check.click()
+        self.wait_for(lambda: control.runtime_settings().get('local_model_diagnostics') is True)
+        self.assertFalse(self.controller.farm_local_seedbar_model.get())
+        self.assertTrue(app.local_model_logging_preference(self.folder)['local_model_diagnostics'])
+        check.click()
+        self.wait_for(lambda: control.runtime_settings().get('local_model_diagnostics') is False)
+        self.assertFalse(app.local_model_logging_preference(self.folder)['local_model_diagnostics'])
+
     def test_friend_fast_toggle_and_comparison_in_modern_view(self):
         from PySide6.QtWidgets import QCheckBox, QPushButton
         window = self.open_modern()
-        window.select(2)
+        window.select(window.PAGES.index('好友采集'))
         check = window.findChild(QCheckBox, 'farm_friend_fast_mode')
         self.assertIsNotNone(check)
         self.assertFalse(check.isChecked())
@@ -120,7 +477,7 @@ class DesktopIntegrationTest(unittest.TestCase):
         self.open_app()
         self.assertEqual(self.session.mode, 'modern')
         window = self.session.window
-        window.select(2)
+        window.select(window.PAGES.index('好友采集'))
         check = window.findChild(QCheckBox, 'farm_friend_fast_mode')
         self.assertTrue(check.isChecked())
         with patch.object(self.root, 'report_callback_exception') as callback_error:
@@ -136,6 +493,22 @@ class DesktopIntegrationTest(unittest.TestCase):
         self.assertIsNotNone(next(button for button in window.findChildren(QPushButton)
                                   if button.property('actionName') == 'capture_friend_region'))
 
+    def test_planting_wait_friend_switches_are_exclusive_in_modern_view(self):
+        from PySide6.QtWidgets import QCheckBox
+        window=self.open_modern()
+        window.select(window.PAGES.index('自动种植'))
+        ordinary=window.findChild(QCheckBox,'farm_friend_harvest')
+        high=window.findChild(QCheckBox,'farm_friend_harvest_high')
+        self.assertIsNotNone(ordinary)
+        self.assertIsNotNone(high)
+        self.assertFalse(high.isChecked())
+        ordinary.click()
+        self.wait_for(lambda: self.controller.farm_friend_harvest.get())
+        high.click()
+        self.wait_for(lambda: self.controller.farm_friend_harvest_high.get() and not ordinary.isChecked())
+        ordinary.click()
+        self.wait_for(lambda: self.controller.farm_friend_harvest.get() and not high.isChecked())
+
     def test_task_toggle_keeps_garden_state_when_switching_interfaces(self):
         from PySide6.QtWidgets import QPushButton
         controller = self.controller
@@ -145,7 +518,7 @@ class DesktopIntegrationTest(unittest.TestCase):
         control.start_friends()
         controller.refresh_task_buttons()
         window = self.open_modern()
-        window.select(2)
+        window.select(window.PAGES.index('好友采集'))
         buttons = {b.property('actionName'): b for b in window.findChildren(QPushButton)}
         friends = buttons['toggle_friends']
         farm = buttons['toggle_farm']
@@ -171,7 +544,7 @@ class DesktopIntegrationTest(unittest.TestCase):
     def test_new_controls_commit_old_settings_and_delegate_selected_account(self):
         from PySide6.QtWidgets import QLineEdit, QPushButton
         window = self.open_modern()
-        window.select(5)
+        window.select(window.PAGES.index('设备与设置'))
         seconds = window.findChild(QLineEdit, 'awake_interval')
         seconds.setFocus()
         seconds.selectAll()
@@ -202,7 +575,7 @@ class DesktopIntegrationTest(unittest.TestCase):
         edited = '192.168.1.6:15556'
         self.controller.tcp_box['values'] = (saved,)
         window = self.open_modern()
-        window.select(5)
+        window.select(window.PAGES.index('设备与设置'))
         address = window.findChild(QComboBox, 'tcp_address')
         entry = address.lineEdit()
         entry.setFocus()
@@ -218,13 +591,56 @@ class DesktopIntegrationTest(unittest.TestCase):
             self.wait_for(lambda: len(checked) == 2 and not self.session.pending)
             self.assertEqual(checked, [edited, saved])
 
+    @unittest.skipUnless(sys.platform == 'win32', 'Uses the Windows image opener')
+    def test_log_image_links_preserve_text_selection_and_open_on_click(self):
+        from PySide6.QtCore import QUrl
+
+        window = self.open_modern()
+        window.select(window.PAGES.index('运行日志'))
+        folder = self.folder / '诊断 截图'
+        folder.mkdir()
+        image = folder / '原图 #1.png'
+        image.touch()
+        message = f'诊断原图：{image}（1260×2844）；非图片：{folder / "说明.txt"}'
+        self.controller.log(message)
+        self.controller.pump()
+        window.refresh_log()
+        box = window.log_box
+        self.assertIn(message, box.toPlainText())
+        self.assertIn(message, (self.folder / 'logs' / 'assistant.log').read_text(encoding='utf-8'))
+        path_cursor = box.document().find(str(image))
+        box.setTextCursor(path_cursor)
+        start = path_cursor.selectionEnd() - len(image.name)
+        path_cursor.setPosition(start + 1)
+        click = box.cursorRect(path_cursor).center()
+        self.assertEqual(QUrl(box.anchorAt(click)).toLocalFile(), image.as_posix())
+        plain_cursor = box.document().find('1260×2844')
+        self.assertFalse(box.anchorAt(box.cursorRect(plain_cursor).center()))
+        box.setTextCursor(path_cursor)
+        target = box.viewport()
+        path_cursor.setPosition(start + len(image.name) - 1)
+        drag_end = box.cursorRect(path_cursor).center()
+        with patch('desktop_ui.os.startfile') as open_file, patch('desktop_ui.QMessageBox.warning') as warning:
+            self.qt_test.mousePress(target, self.qt_left, pos=click)
+            self.qt_test.mouseMove(target, pos=drag_end)
+            self.qt_test.mouseRelease(target, self.qt_left, pos=drag_end)
+            self.assertTrue(box.textCursor().hasSelection())
+            open_file.assert_not_called()
+            self.qt_test.mouseClick(target, self.qt_left, pos=click)
+            open_file.assert_called_once_with(str(image.resolve()))
+            warning.assert_not_called()
+            image.unlink()
+            self.qt_test.mouseClick(target, self.qt_left, pos=click)
+            open_file.assert_called_once()
+            self.assertIn('图片文件已找不到', warning.call_args.args[2])
+
     def test_clear_log_preview_survives_view_switch_and_keeps_audit_file(self):
         from PySide6.QtWidgets import QPushButton
 
         window = self.open_modern()
         self.controller.log('清空前的日志')
         self.controller.pump()
-        window.select(6)
+        window.select(window.PAGES.index('运行日志'))
         window.refresh(allow_switch=True)
         self.assertIn('清空前的日志', window.log_box.toPlainText())
         button, = (item for item in window.findChildren(QPushButton)
@@ -234,8 +650,8 @@ class DesktopIntegrationTest(unittest.TestCase):
         self.assertEqual(self.controller.logbox.get('1.0', 'end-1c'), '')
         self.controller.log('清空后收到的日志')
         self.controller.pump()
-        window.select(5)
-        window.select(6)
+        window.select(window.PAGES.index('设备与设置'))
+        window.select(window.PAGES.index('运行日志'))
         window.refresh(allow_switch=True)
         self.assertIn('清空后收到的日志', window.log_box.toPlainText())
         self.assertNotIn('清空前的日志', window.log_box.toPlainText())
@@ -250,7 +666,7 @@ class DesktopIntegrationTest(unittest.TestCase):
         self.controller.events.put(('garden_orders', '花园订单：3 个'))
         self.controller.events.put(('log', '测试日志'))
         self.controller.pump()
-        window.select(6)
+        window.select(window.PAGES.index('运行日志'))
         window.refresh(allow_switch=True)
         self.assertIn('测试日志', window.log_box.toPlainText())
         self.qt_test.mouseClick(window.switch_button, self.qt_left)

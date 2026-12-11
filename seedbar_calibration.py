@@ -13,26 +13,47 @@ import numpy as np
 from PIL import Image
 
 
-def propose_seedbar(image, *, port=8080, key=None):
-    """Request a normalized bounding box from a local llama-server."""
+def propose_seedbar(image, **endpoint):
+    return propose_box(image, 'seed_tray',
+                       'Find the horizontal scrollable seed selection tray with plant icons and stock counts. '
+                       'Include its full outer frame with the top and bottom edges. ', **endpoint)
+
+
+def propose_garden_board(image, **endpoint):
+    # Use the garden search band from the current full-resolution capture.
+    # Removing the header and bottom navigation gives the model more detail per tile.
+    top = round(image.height * 700 / 1920)
+    bottom = round(image.height * 1800 / 1920)
+    view = image.crop((0, top, image.width, bottom))
+    view.thumbnail((426, 620), Image.Resampling.LANCZOS)
+    box = propose_box(view, 'garden_board',
+                      'Locate the large continuous brown diamond grid of farming tiles, along with the soil under all the plants. '
+                      'The platform may be cut off at the sides. Bound the full visible grid, including its lowest tile. '
+                      'Exclude green grass, shop, order robot, road and buttons. ', **endpoint)
+    if box is None:
+        return None
+    return tuple(top + round(edge * (bottom - top) / view.height) if i % 2 else
+                 round(edge * image.width / view.width) for i, edge in enumerate(box))
+
+
+def propose_box(image, subject, prompt, *, port=8080, key=None, trace=None):
     png = io.BytesIO()
     image.convert('RGB').save(png, format='PNG')
-    data_url = 'data:image/png;base64,' + base64.b64encode(png.getvalue()).decode('ascii')
+    payload = png.getvalue()
+    data_url = 'data:image/png;base64,' + base64.b64encode(payload).decode('ascii')
     body = {
         'messages': [{'role': 'user', 'content': [
             {'type': 'image_url', 'image_url': {'url': data_url}},
             {'type': 'text', 'text': (
-                'Find the horizontal scrollable seed selection tray in this garden screenshot. '
-                'It contains a single row of large plant icons and their small inventory counts underneath. '
-                'Return the full outer frame including the top and bottom edges, in (left, top, right, bottom) '
-                'coordinates from 0 to 1000 relative to the image. If absent, obscured or uncertain, return an empty box. '
+                prompt + 'Return (left, top, right, bottom) coordinates from 0 to 1000 relative to the image. '
+                'If absent, obscured or uncertain, return an empty box. '
                 'Return only a JSON object with the integer array field box.'
             )},
         ]}],
         'temperature': 0,
         'reasoning_effort': 'none',
         'max_tokens': 96,
-        'response_format': {'type': 'json_schema', 'json_schema': {'name': 'seed_tray', 'schema': {
+        'response_format': {'type': 'json_schema', 'json_schema': {'name': subject, 'schema': {
             'type': 'object', 'properties': {'box': {'type': 'array', 'items': {'type': 'integer'}}},
             'required': ['box'], 'additionalProperties': False,
         }}},
@@ -42,6 +63,8 @@ def propose_seedbar(image, *, port=8080, key=None):
         headers = {'Content-Type': 'application/json'}
         if key is not None:
             headers['Authorization'] = 'Bearer ' + key
+        if trace is not None:
+            trace.start(subject, payload, image.size)
         connection.request('POST', '/v1/chat/completions', json.dumps(body), headers)
         response = connection.getresponse()
         if response.status != 200:
@@ -49,13 +72,24 @@ def propose_seedbar(image, *, port=8080, key=None):
         data = json.loads(response.read(65536))
         box = json.loads(data['choices'][0]['message']['content'])['box']
     except (HTTPException, OSError, KeyError, IndexError, TypeError, ValueError) as exc:
+        if trace is not None:
+            trace.response(payload, 'error')
         raise ValueError('无法读取本机模型响应。请检查运行选项中的本地模型状态。') from exc
     finally:
         connection.close()
     if (not isinstance(box, list) or len(box) != 4 or
             any(type(edge) is not int or not 0 <= edge <= 1000 for edge in box)):
+        if trace is not None:
+            trace.response(payload, 'empty' if box == [] else 'invalid')
         return None
-    return tuple(round(edge * image.size[index % 2] / 1000) for index, edge in enumerate(box))
+    if box[0] >= box[2] or box[1] >= box[3]:
+        if trace is not None:
+            trace.response(payload, 'invalid')
+        return None
+    pixels = tuple(round(edge * image.size[index % 2] / 1000) for index, edge in enumerate(box))
+    if trace is not None:
+        trace.response(payload, 'box', box, pixels)
+    return pixels
 
 
 def suggest_tray(image, **endpoint):

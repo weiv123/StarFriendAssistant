@@ -2,7 +2,9 @@
 import hashlib
 import json
 import os
+import re
 import tempfile
+from datetime import datetime
 from pathlib import Path
 
 import cv2
@@ -13,8 +15,60 @@ REFERENCE_SIZE = (1260, 2844)
 PAGE_NAMES = {
     'farm': '我的花园', 'farm_seedbar': '作物栏', 'garden_orders': '花园订单', 'star_search': '星空寻友',
     'friend_garden': '好友花园', 'friend_fast_region': '好友花园识别范围', 'friend_list': '好友列表', 'friend_entry': '好友列表入口',
-    'douyin_comments': '抖音评论或消息',
+    'douyin_comments': '抖音评论或消息', 'friend_crop_probe': '好友单株预筛位置',
 }
+
+# Historical logs only stored 16 characters of the digest. A matching
+# observation can suggest a legacy preview, never authorize its use.
+_LEGACY_ENDPOINT = r'[A-Za-z0-9._-]+:\d{1,5}'
+_LEGACY_IDENTITY_LINE = re.compile(
+    r'^(?P<time>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}) 无线重连｜'
+    rf'(?:任务目标 (?P<task>{_LEGACY_ENDPOINT})｜原手机 |手动检查 (?P<manual>{_LEGACY_ENDPOINT})｜|'
+    rf'{_LEGACY_ENDPOINT}｜[\d.]+ 秒｜已接回 {_LEGACY_ENDPOINT} → '
+    rf'(?P<adopted>{_LEGACY_ENDPOINT})｜截图 \d+×\d+｜)'
+    r'UDID 指纹 (?P<fingerprint>[a-f0-9]{16})$'
+)
+
+
+def legacy_farm_calibration_records(directory, fingerprint, size):
+    """Offer records with contemporaneous, non-conflicting identity evidence."""
+    if not isinstance(fingerprint, str) or not re.fullmatch(r'[a-f0-9]{64}', fingerprint):
+        return []
+    directory = Path(directory)
+    observed = {}
+    for name in ('assistant.log.1', 'assistant.log'):
+        try:
+            with (directory / 'logs' / name).open('rb') as stream:
+                stream.seek(max(0, os.fstat(stream.fileno()).st_size - 6 * 1024 * 1024))
+                lines = stream.read(6 * 1024 * 1024).decode('utf-8', errors='replace').splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            match = _LEGACY_IDENTITY_LINE.fullmatch(line)
+            if match is None:
+                continue
+            endpoint = match['task'] or match['manual'] or match['adopted']
+            try:
+                when = datetime.fromisoformat(match['time'])
+            except ValueError:
+                continue
+            observed.setdefault(endpoint, []).append((when, match['fingerprint']))
+    records = []
+    for endpoint, events in observed.items():
+        if {prefix for _, prefix in events} != {fingerprint[:16]}:
+            continue
+        path = Path(directory) / 'page_positions' / (
+            hashlib.sha256(f'{endpoint}|{size}|farm'.encode()).hexdigest() + '.json')
+        try:
+            modified = datetime.fromtimestamp(path.stat().st_mtime)
+            if not any(0 <= (modified - when).total_seconds() <= 600 for when, _ in events):
+                continue
+            record = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError, OverflowError):
+            continue
+        if isinstance(record, dict) and ('confirmed_board' in record or 'farm_outfit_profiles' in record):
+            records.append((modified, record))
+    return [value for _, value in sorted(records, key=lambda item: item[0], reverse=True)]
 
 
 def map_point(point, source, target):
@@ -28,10 +82,21 @@ def map_point(point, source, target):
 
 class PagePositions:
     def __init__(self, directory, device, size, page, *, log=None):
-        self.log = log
+        self.log, self.page = log, page
         self.context = f'{PAGE_NAMES.get(page, page)}（{size[0]}×{size[1]}）'
         key = hashlib.sha256(f'{device}|{size}|{page}'.encode()).hexdigest()
         self.path = Path(directory) / 'page_positions' / (key + '.json')
+        self.reload()
+        if not self.values and self.log is not None:
+            hints = {
+                'friend_entry': '若无法确认，请在手机上返回自己的花园后重试好友采集。',
+                'friend_crop_probe': '请打开好友花园并使用「设置预筛位置」。',
+                'friend_fast_region': '若无法确认，请打开好友花园、关闭弹层后使用「框选识别范围」。',
+            }
+            hint = hints.get(page, '若无法确认，请在手机上打开对应页面后使用「重新识别页面位置」。')
+            self.log(f'{self.context}：没有已保存的页面位置，将根据当前手机画面定位。{hint}')
+
+    def reload(self):
         self.values = {}
         try:
             values = json.loads(self.path.read_text(encoding='utf-8'))
@@ -39,13 +104,6 @@ class PagePositions:
                 self.values = values
         except (OSError, ValueError):
             pass
-        if not self.values and self.log is not None:
-            hints = {
-                'friend_entry': '若无法确认，请在手机上返回自己的花园后重试好友采集。',
-                'friend_fast_region': '若无法确认，请打开好友花园、关闭弹层后使用「框选识别范围」。',
-            }
-            hint = hints.get(page, '若无法确认，请在手机上打开对应页面后使用「重新识别页面位置」。')
-            self.log(f'{self.context}：没有已保存的页面位置，将根据当前手机画面定位。{hint}')
 
     def box(self, name):
         box = self.values.get(name)
@@ -57,6 +115,10 @@ class PagePositions:
 
     def save(self, *, replace=False, **boxes):
         updated = {} if replace else self.values.copy()
+        if replace and self.page == 'farm' and 'farm_outfit_profiles' in self.values:
+            # Force re-detection replaces transient positions, not the user's
+            # separately confirmed outfit calibrations for this viewport.
+            updated['farm_outfit_profiles'] = self.values['farm_outfit_profiles']
         updated.update({name: list(box) for name, box in boxes.items()})
         if updated == self.values:
             return
